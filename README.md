@@ -13,7 +13,7 @@ Add `megas_pinakas` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:megas_pinakas, "~> 0.7.0"}
+    {:megas_pinakas, "~> 0.8.0"}
   ]
 end
 ```
@@ -110,7 +110,7 @@ For production, use [Goth](https://github.com/peburrows/goth) for Google Cloud a
 # Add to dependencies in mix.exs
 def deps do
   [
-    {:megas_pinakas, "~> 0.7.0"},
+    {:megas_pinakas, "~> 0.8.0"},
     {:goth, "~> 1.4"}
   ]
 end
