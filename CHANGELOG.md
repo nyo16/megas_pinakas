@@ -11,6 +11,8 @@ Hardening, security, correctness, and test-isolation release (targeting `0.8.0`)
 
 ### Breaking
 
+- **Erlang/OTP 27+ required.** Updating `grpc_connection_pool` to `~> 0.5.8`
+  (and `cowlib >= 2.21`) requires OTP 27+ for Erlang `maybe` syntax.
 - **`Auth` fails closed when `:goth` is configured.** `Goth.fetch/1` returning
   `{:error, reason}` now returns `{:error, {:goth_error, reason}}` instead of
   silently falling back to the ambient `gcloud` CLI. Non-boolean values for

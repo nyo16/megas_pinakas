@@ -4,7 +4,7 @@ An Elixir client library for Google Cloud BigTable, providing a high-level inter
 
 ## Requirements
 
-Elixir 1.18 or later (the locked `googleapis` 0.1.0, pulled in by `grpc`, requires it).
+Elixir 1.18+ and Erlang/OTP 27+ (`googleapis` 0.1.0 requires Elixir 1.18+; `cowlib >= 2.21` pulled in by `grpc_connection_pool` / `gun` uses OTP 27 `maybe` syntax).
 
 ## Installation
 

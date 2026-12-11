@@ -26,8 +26,7 @@ mix test --failed                        # Re-run only failed tests
 
 Everything that issues an RPC is tagged `@moduletag :emulator` and uses
 `MegasPinakas.Test.Emulator` (`test/support/emulator.ex`); `await_pool!/1` waits
-for both pools. CI runs `--include emulator` on Elixir 1.18.3/OTP 26.2 and
-1.18.3/OTP 27.2.
+for both pools. CI runs `--include emulator` on Elixir 1.20.5/OTP 28.5.
 
 The emulator does not implement `PartialUpdateCluster` and **crashes** on it:
 never call `MegasPinakas.InstanceAdmin.partial_update_cluster/4` against the
