@@ -3,6 +3,7 @@ defmodule MegasPinakas.ConfigTest do
   # suites that read them.
   use ExUnit.Case, async: false
 
+  alias Elixir.Config.Reader, as: ConfigReader
   alias MegasPinakas.Config
 
   @env_var "BIGTABLE_EMULATOR_HOST"
@@ -250,16 +251,20 @@ defmodule MegasPinakas.ConfigTest do
     # Client hard-codes the lookup name; honouring a custom one would start a
     # pool no RPC can reach.
     test "overrides an explicitly named pool with the name Client looks up" do
-      pool = [endpoint: [type: :local, host: "127.0.0.1", port: 9090], pool: [name: My.Pool]]
+      with_emulator_env(nil, nil, fn ->
+        pool = [endpoint: [type: :local, host: "127.0.0.1", port: 9090], pool: [name: My.Pool]]
 
-      with_app_env(GrpcConnectionPool, pool, fn ->
-        assert Config.build_pool_config().pool.name == MegasPinakas.ConnectionPool
+        with_app_env(GrpcConnectionPool, pool, fn ->
+          assert Config.build_pool_config().pool.name == MegasPinakas.ConnectionPool
+        end)
       end)
     end
 
     test "raises on an invalid GrpcConnectionPool config instead of using defaults" do
-      with_app_env(GrpcConnectionPool, [endpoint: [type: :local]], fn ->
-        assert_raise ArgumentError, ~r/GrpcConnectionPool/, fn -> Config.build_pool_config() end
+      with_emulator_env(nil, nil, fn ->
+        with_app_env(GrpcConnectionPool, [endpoint: [type: :local]], fn ->
+          assert_raise ArgumentError, ~r/GrpcConnectionPool/, fn -> Config.build_pool_config() end
+        end)
       end)
     end
   end
@@ -397,9 +402,19 @@ defmodule MegasPinakas.ConfigTest do
       end)
     end
 
-    test "rejects non-local GrpcConnectionPool endpoints without valid TLS" do
+    test "rejects non-local GrpcConnectionPool endpoints without valid verified TLS" do
+      valid_ssl = GrpcConnectionPool.Config.default_production_ssl()
+
       bad_pools = [
         [endpoint: [type: :production, host: "bigtable.googleapis.com", port: 443, ssl: []]],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            ssl: [verify: :verify_none]
+          ]
+        ],
         [endpoint: [type: :custom, host: "bigtable.googleapis.com", port: 443]],
         [endpoint: [type: :custom, host: "bigtable.googleapis.com", port: 443, ssl: []]],
         [
@@ -407,7 +422,40 @@ defmodule MegasPinakas.ConfigTest do
             type: :production,
             host: "bigtable.googleapis.com",
             port: 443,
+            credentials: false
+          ]
+        ],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            credentials: []
+          ]
+        ],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
             credentials: GRPC.Credential.new(ssl: [])
+          ]
+        ],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            ssl: valid_ssl,
+            credentials: GRPC.Credential.new(ssl: [])
+          ]
+        ],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            credentials: GRPC.Credential.new(ssl: [verify: :verify_none])
           ]
         ]
       ]
@@ -419,7 +467,74 @@ defmodule MegasPinakas.ConfigTest do
             assert_raise ArgumentError, ~r/TLS/, fn -> Config.build_admin_pool_config() end
           end)
         end
+
+        valid_cred_pool = [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            credentials: GRPC.Credential.new(ssl: valid_ssl)
+          ]
+        ]
+
+        with_app_env(GrpcConnectionPool, valid_cred_pool, fn ->
+          assert %GrpcConnectionPool.Config{} = Config.build_pool_config()
+          assert %GrpcConnectionPool.Config{} = Config.build_admin_pool_config()
+        end)
       end)
+    end
+  end
+
+  describe "config/runtime.exs (:prod)" do
+    defp with_runtime_env(overrides, fun) do
+      vars = ["MEGAS_PINAKAS_GOTH_NAME", "MEGAS_PINAKAS_POOL_SIZE"]
+      originals = Map.new(vars, &{&1, System.get_env(&1)})
+
+      Enum.each(vars, &System.delete_env/1)
+      Enum.each(overrides, fn {k, v} -> if v, do: System.put_env(k, v) end)
+
+      try do
+        fun.()
+      after
+        Enum.each(originals, fn
+          {k, nil} -> System.delete_env(k)
+          {k, v} -> System.put_env(k, v)
+        end)
+      end
+    end
+
+    test "parses valid MEGAS_PINAKAS_GOTH_NAME and MEGAS_PINAKAS_POOL_SIZE" do
+      with_runtime_env(
+        %{"MEGAS_PINAKAS_GOTH_NAME" => "MyApp.Goth", "MEGAS_PINAKAS_POOL_SIZE" => "12"},
+        fn ->
+          cfg = ConfigReader.read!("config/runtime.exs", env: :prod)
+          assert cfg[:megas_pinakas][:goth] == MyApp.Goth
+          assert cfg[:megas_pinakas][:default_pool_size] == 12
+        end
+      )
+
+      with_runtime_env(%{"MEGAS_PINAKAS_GOTH_NAME" => "Elixir.MyApp.Goth"}, fn ->
+        cfg = ConfigReader.read!("config/runtime.exs", env: :prod)
+        assert cfg[:megas_pinakas][:goth] == MyApp.Goth
+      end)
+    end
+
+    test "rejects malformed MEGAS_PINAKAS_GOTH_NAME and invalid MEGAS_PINAKAS_POOL_SIZE" do
+      for bad <- ["", "   ", ".", "Elixir.", "my_goth", "MyApp..Goth", "MyApp Goth"] do
+        with_runtime_env(%{"MEGAS_PINAKAS_GOTH_NAME" => bad}, fn ->
+          assert_raise ArgumentError, ~r/MEGAS_PINAKAS_GOTH_NAME/, fn ->
+            ConfigReader.read!("config/runtime.exs", env: :prod)
+          end
+        end)
+      end
+
+      for bad <- ["", "0", "-5", "abc", "10x"] do
+        with_runtime_env(%{"MEGAS_PINAKAS_POOL_SIZE" => bad}, fn ->
+          assert_raise ArgumentError, ~r/MEGAS_PINAKAS_POOL_SIZE/, fn ->
+            ConfigReader.read!("config/runtime.exs", env: :prod)
+          end
+        end)
+      end
     end
   end
 end

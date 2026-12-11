@@ -398,6 +398,25 @@ defmodule MegasPinakas.StreamingTest do
                          }}
       end
     end
+
+    test "does not emit :retry telemetry when advancing past cursor exhausts the row set" do
+      {reader, calls} =
+        scripted_reader([
+          {:error, {:incomplete_read, {:deadline_exceeded, "slow"}}, "k2"}
+        ])
+
+      rows =
+        Streaming.stream_rows("p", "i", "t",
+          rows: MegasPinakas.row_set(["k1", "k2"]),
+          batch_size: 10,
+          read_fun: reader
+        )
+        |> Enum.to_list()
+
+      assert rows == []
+      assert calls.() == 1
+      refute Enum.any?(stream_events(), &(elem(&1, 1) == :retry))
+    end
   end
 
   describe "against the emulator" do

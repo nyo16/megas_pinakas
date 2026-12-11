@@ -472,6 +472,18 @@ defmodule MegasPinakas.RowAssemblerTest do
 
       assert RowAssembler.reduce_all([response([partial_commit])]) ==
                {:error, {:incomplete_read, :malformed_commit_row}}
+
+      missing_family =
+        chunk(row_key: "r1", qualifier: "a", value: "v", row_status: {:commit_row, true})
+
+      assert RowAssembler.apply_chunk(missing_family, RowAssembler.new()) ==
+               {:error, :malformed_commit_row}
+
+      missing_qualifier =
+        chunk(row_key: "r1", family_name: "cf", value: "v", row_status: {:commit_row, true})
+
+      assert RowAssembler.apply_chunk(missing_qualifier, RowAssembler.new()) ==
+               {:error, :malformed_commit_row}
     end
 
     test "resets qualifier to nil when family changes" do

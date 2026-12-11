@@ -304,50 +304,80 @@ defmodule MegasPinakas.Auth do
   end
 
   defp collect_port_output(port, os_pid, deadline, acc) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    receive do
-      {^port, {:data, chunk}} ->
-        collect_port_output(port, os_pid, deadline, [chunk | acc])
+    if remaining <= 0 do
+      terminate_port(port, os_pid)
+      {:error, :gcloud_timeout}
+    else
+      receive do
+        {^port, {:data, chunk}} ->
+          collect_port_output(port, os_pid, deadline, [chunk | acc])
 
-      {^port, {:exit_status, 0}} ->
-        output = acc |> Enum.reverse() |> IO.iodata_to_binary()
+        {^port, {:exit_status, 0}} ->
+          parse_gcloud_output(acc)
 
-        case last_non_empty_line(output) do
-          nil ->
-            {:error, {:gcloud_error, :empty_output}}
-
-          token ->
-            {:ok, %{token: "Bearer #{token}", expires_at: now() + @gcloud_assumed_ttl_seconds}}
-        end
-
-      {^port, {:exit_status, status}} ->
-        {:error, {:gcloud_error, {:exit_status, status}}}
-    after
-      remaining ->
-        terminate_port(port, os_pid)
-        {:error, :gcloud_timeout}
+        {^port, {:exit_status, status}} ->
+          {:error, {:gcloud_error, {:exit_status, status}}}
+      after
+        remaining ->
+          terminate_port(port, os_pid)
+          {:error, :gcloud_timeout}
+      end
     end
   end
 
+  defp parse_gcloud_output(acc) do
+    output = acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+    case last_non_empty_line(output) do
+      nil ->
+        {:error, {:gcloud_error, :empty_output}}
+
+      token ->
+        {:ok, %{token: "Bearer #{token}", expires_at: now() + @gcloud_assumed_ttl_seconds}}
+    end
+  end
+
+  # Kill the OS child BEFORE closing the port so the BEAM cannot reap it and
+  # let the OS recycle `os_pid` before `kill -KILL` runs.
   defp terminate_port(port, os_pid) do
+    if port_alive?(port) and is_integer(os_pid) do
+      kill_os_pid(os_pid)
+    end
+
     try do
       Port.close(port)
     catch
       :error, :badarg -> :ok
     end
 
-    if is_integer(os_pid) do
-      if kill = System.find_executable("kill") do
-        try do
-          System.cmd(kill, ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
-        rescue
-          _ -> :ok
-        end
+    flush_port(port)
+  end
+
+  defp port_alive?(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, _} -> not exit_status_queued?(port)
+      _ -> false
+    end
+  end
+
+  defp exit_status_queued?(port) do
+    receive do
+      {^port, {:exit_status, _}} -> true
+    after
+      0 -> false
+    end
+  end
+
+  defp kill_os_pid(os_pid) do
+    if kill = System.find_executable("kill") do
+      try do
+        System.cmd(kill, ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+      rescue
+        _ -> :ok
       end
     end
-
-    flush_port(port)
   end
 
   defp flush_port(port) do

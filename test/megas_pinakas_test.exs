@@ -385,6 +385,46 @@ defmodule MegasPinakasTest do
       assert_raise FunctionClauseError, fn -> read_modify_write_row.("p", "i", "t", 123, []) end
       assert_raise FunctionClauseError, fn -> read_modify_write_row.("p", "i", "t", "k", nil) end
     end
+
+    test "Data and Admin entrypoints validate per-call :timeout before any RPC" do
+      for bad <- [0, -1, "5000"] do
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.read_rows("p", "i", "t", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.mutate_row("p", "i", "t", "k", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.mutate_rows("p", "i", "t", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.sample_row_keys("p", "i", "t", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.check_and_mutate_row("p", "i", "t", "k", nil, [], [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.read_modify_write_row("p", "i", "t", "k", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.Admin.list_tables("p", "i", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.Admin.get_operation("operations/op-1", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.InstanceAdmin.list_instances("p", timeout: bad)
+        end
+      end
+    end
   end
 
   # Helper to build test rows

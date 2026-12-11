@@ -109,9 +109,37 @@ defmodule MegasPinakas.CounterTest do
     end
   end
 
-  describe "increment_many/6 empty short-circuit" do
+  describe "increment_many/6 empty short-circuit and decode error propagation" do
     test "returns {:ok, %{}} without issuing an RPC" do
       assert Counter.increment_many("p", "i", "t", "r", []) == {:ok, %{}}
+    end
+
+    test "extract_all_counter_values/2 propagates decode errors instead of returning nil" do
+      response = counter_response("cf", "bad", "not-8-bytes")
+
+      assert Counter.extract_all_counter_values(response, [{"cf", "bad", 1}]) ==
+               {:error, {:decode, "cf:bad", :invalid_integer_format}}
+    end
+  end
+
+  describe "increment_if_exists/8 contention" do
+    test "returns {:error, :contention} after exhausting CAS attempts" do
+      {:ok, attempts} = Agent.start_link(fn -> 0 end)
+      row = counter_response("cf", "views", Types.encode(:integer, 10)).row
+
+      read_fun = fn _p, _i, _t, _k, _opts -> {:ok, row} end
+
+      cas_fun = fn _p, _i, _t, _k, _pred, _t_muts, _f_muts, _opts ->
+        Agent.update(attempts, &(&1 + 1))
+        {:ok, %{predicate_matched: false}}
+      end
+
+      assert Counter.increment_if_exists("p", "i", "t", "r", "cf", "views", 1,
+               read_fun: read_fun,
+               cas_fun: cas_fun
+             ) == {:error, :contention}
+
+      assert Agent.get(attempts, & &1) == 5
     end
   end
 

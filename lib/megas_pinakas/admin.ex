@@ -97,6 +97,7 @@ defmodule MegasPinakas.Admin do
           {:ok, %Table{}} | {:error, term()}
   def create_table(project_id, instance_id, table_id, opts \\ []) do
     parent = Config.instance_path(project_id, instance_id)
+    _ = Config.table_path(project_id, instance_id, table_id)
     column_families = build_column_families(Keyword.get(opts, :column_families, %{}))
     initial_splits = build_initial_splits(Keyword.get(opts, :initial_splits, []))
     timeout = Auth.validate_timeout!(opts)
@@ -607,7 +608,7 @@ defmodule MegasPinakas.Admin do
 
     valid_segments? =
       Enum.all?(segments, fn seg ->
-        seg != "" and seg not in [".", ".."] and not contains_control_byte?(seg)
+        seg != "" and seg not in [".", "..", "-"] and not contains_control_byte?(seg)
       end)
 
     valid_shape? =
@@ -655,21 +656,26 @@ defmodule MegasPinakas.Admin do
     if remaining <= 0 do
       {:error, :timeout}
     else
-      case invoke_get_fun(get_fun, name, remaining) do
-        {:ok, %Operation{done: true} = operation} ->
-          resolve_operation(operation)
-
-        {:ok, %Operation{}} ->
-          sleep_and_repoll(name, get_fun, poll_interval, deadline)
-
-        {:error, {:unavailable, _}} ->
-          sleep_and_repoll(name, get_fun, poll_interval, deadline)
-
-        {:error, _reason} = error ->
-          error
-      end
+      get_fun
+      |> invoke_get_fun(name, remaining)
+      |> handle_poll_result(name, get_fun, poll_interval, deadline)
     end
   end
+
+  defp handle_poll_result({:ok, %Operation{done: true} = operation}, _name, _fn, _iv, _dl),
+    do: resolve_operation(operation)
+
+  defp handle_poll_result({:ok, %Operation{}}, name, get_fun, poll_interval, deadline),
+    do: sleep_and_repoll(name, get_fun, poll_interval, deadline)
+
+  defp handle_poll_result({:error, {:unavailable, _}}, name, get_fun, poll_interval, deadline),
+    do: sleep_and_repoll(name, get_fun, poll_interval, deadline)
+
+  defp handle_poll_result({:error, {:deadline_exceeded, _}} = error, _name, _fn, _iv, deadline) do
+    if deadline - System.monotonic_time(:millisecond) <= 0, do: {:error, :timeout}, else: error
+  end
+
+  defp handle_poll_result({:error, _reason} = error, _name, _fn, _iv, _dl), do: error
 
   defp sleep_and_repoll(name, get_fun, poll_interval, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
@@ -835,7 +841,7 @@ defmodule MegasPinakas.Admin do
 
   # Argument shape is checked here, before Client.execute/2, so a bad call
   # raises ArgumentError instead of surfacing as {:error, {:execution_error, _}}.
-  defp build_column_families(families) when is_map(families) do
+  defp build_column_families(families) when is_map(families) and not is_struct(families) do
     Map.new(families, fn
       {name, config} when is_binary(name) and is_map(config) and not is_struct(config) ->
         gc_rule = Map.get(config, :gc_rule) || Map.get(config, "gc_rule")

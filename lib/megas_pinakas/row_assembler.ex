@@ -168,16 +168,25 @@ defmodule MegasPinakas.RowAssembler do
       {:commit_row, true} ->
         state = state |> track_row_key(chunk) |> accumulate(chunk)
 
-        if state.row_key == nil or state.partial != nil do
-          {:error, :malformed_commit_row}
-        else
+        if valid_commit_state?(state) do
           {:row, build_row(state.row_key, state.cells), new()}
+        else
+          {:error, :malformed_commit_row}
         end
 
       _other ->
         {:cont, state |> track_row_key(chunk) |> accumulate(chunk)}
     end
   end
+
+  defp valid_commit_state?(%{row_key: row_key, partial: nil, cells: cells})
+       when is_binary(row_key) and row_key != "" do
+    Enum.all?(cells, fn %{family: family, qualifier: qualifier} ->
+      is_binary(family) and is_binary(qualifier)
+    end)
+  end
+
+  defp valid_commit_state?(_state), do: false
 
   # `row_key` is only set on a row's first chunk; proto3 renders the rest as "".
   defp track_row_key(state, %{row_key: key}) when is_binary(key) and key != "" do

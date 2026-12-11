@@ -104,7 +104,9 @@ defmodule MegasPinakas.Config do
     "#{project_path(project_id)}/locations/#{validate_segment!(location, :location)}"
   end
 
-  defp validate_segment!(value, name) when is_binary(value) do
+  @doc false
+  @spec validate_segment!(term(), atom()) :: String.t()
+  def validate_segment!(value, name) when is_binary(value) do
     cond do
       value == "" ->
         raise ArgumentError, "#{name} must be a non-empty string"
@@ -123,7 +125,7 @@ defmodule MegasPinakas.Config do
     end
   end
 
-  defp validate_segment!(value, name) do
+  def validate_segment!(value, name) do
     raise ArgumentError, "#{name} must be a non-empty string, got: #{inspect(value)}"
   end
 
@@ -353,25 +355,44 @@ defmodule MegasPinakas.Config do
 
   defp enforce_tls!(%{type: :local}), do: :ok
 
-  defp enforce_tls!(%{ssl: ssl, credentials: credentials}) do
-    ssl_valid? = is_list(ssl) and ssl != []
-
-    cred_valid? =
-      case credentials do
-        nil -> false
-        %GRPC.Credential{ssl: cred_ssl} -> is_list(cred_ssl) and cred_ssl != []
-        _other -> true
-      end
-
-    if ssl_valid? or cred_valid? do
-      :ok
-    else
+  # Mirrors GrpcConnectionPool.Config.build_connection_opts/2 precedence:
+  # truthy :credentials shadows :ssl, so we validate whichever field will
+  # actually be used and reject non-Credential values (like `credentials: false`
+  # or `[]`) as well as `verify: :verify_none`.
+  defp enforce_tls!(%{credentials: %GRPC.Credential{ssl: cred_ssl}}) do
+    unless valid_ssl_opts?(cred_ssl) do
       raise ArgumentError,
-            "non-local GrpcConnectionPool endpoint requires valid TLS: set non-empty :ssl " <>
-              "(e.g. GrpcConnectionPool.Config.default_production_ssl()) or :credentials, " <>
-              "or use type: :local for plaintext emulator connections"
+            "non-local GrpcConnectionPool endpoint requires verified TLS in :credentials " <>
+              "(non-empty :ssl without verify: :verify_none), or use type: :local for " <>
+              "plaintext emulator connections"
     end
+
+    :ok
   end
+
+  defp enforce_tls!(%{credentials: nil, ssl: ssl}) do
+    unless valid_ssl_opts?(ssl) do
+      raise ArgumentError,
+            "non-local GrpcConnectionPool endpoint requires verified TLS: set non-empty :ssl " <>
+              "(e.g. GrpcConnectionPool.Config.default_production_ssl(), without " <>
+              "verify: :verify_none) or :credentials, or use type: :local for plaintext " <>
+              "emulator connections"
+    end
+
+    :ok
+  end
+
+  defp enforce_tls!(%{credentials: other}) do
+    raise ArgumentError,
+          "non-local GrpcConnectionPool endpoint :credentials must be a %GRPC.Credential{} " <>
+            "with verified TLS or nil, got: #{inspect(other)}"
+  end
+
+  defp valid_ssl_opts?(ssl) when is_list(ssl) and ssl != [] do
+    Keyword.keyword?(ssl) and Keyword.get(ssl, :verify) != :verify_none
+  end
+
+  defp valid_ssl_opts?(_), do: false
 
   defp build_endpoint_config(production_host, pool_name) do
     pool_size = Application.get_env(:megas_pinakas, :default_pool_size, @default_pool_size)

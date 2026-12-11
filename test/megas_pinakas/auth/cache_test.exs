@@ -75,23 +75,31 @@ defmodule MegasPinakas.Auth.CacheTest do
 
   defp source_result({:error, reason}, _counter, _ttl), do: {:error, reason}
 
-  defp await_cache_queue(expected_len, attempts \\ 200) do
-    pid = Process.whereis(Cache)
+  # Spawns `n` concurrent `Cache.fetch_token/0` callers and blocks until every
+  # caller's `:refresh` call has been sent to the Cache GenServer via BEAM send
+  # tracing (deterministic, zero sleeps).
+  defp spawn_queued_callers(n) do
+    cache_pid = Process.whereis(Cache)
+    test_pid = self()
 
-    case Process.info(pid, :message_queue_len) do
-      {:message_queue_len, len} when len >= expected_len ->
-        :ok
+    tasks =
+      for _ <- 1..n do
+        Task.async(fn ->
+          :erlang.trace(self(), true, [:send, {:tracer, test_pid}])
 
-      _ when attempts > 0 ->
-        :erlang.yield()
-        Process.sleep(1)
-        await_cache_queue(expected_len, attempts - 1)
+          try do
+            Cache.fetch_token()
+          after
+            :erlang.trace(self(), false, [:send])
+          end
+        end)
+      end
 
-      other ->
-        flunk(
-          "timed out waiting for #{expected_len} queued callers on Cache, got #{inspect(other)}"
-        )
+    for _ <- 1..n do
+      assert_receive {:trace, _caller, :send, {:"$gen_call", _, :refresh}, ^cache_pid}, 2_000
     end
+
+    tasks
   end
 
   defp fetch_count(counter), do: :counters.get(counter, 1)
@@ -198,12 +206,7 @@ defmodule MegasPinakas.Auth.CacheTest do
           first = Task.async(fn -> Cache.fetch_token() end)
           assert_receive {:source_entered, source_pid}, 1_000
 
-          others =
-            for _ <- 2..callers do
-              Task.async(fn -> Cache.fetch_token() end)
-            end
-
-          await_cache_queue(callers - 1)
+          others = spawn_queued_callers(callers - 1)
           send(source_pid, :release_source)
 
           results = Enum.map([first | others], &Task.await(&1, 5_000))
@@ -262,12 +265,7 @@ defmodule MegasPinakas.Auth.CacheTest do
           first = Task.async(fn -> Cache.fetch_token() end)
           assert_receive {:source_entered, source_pid}, 1_000
 
-          others =
-            for _ <- 2..callers do
-              Task.async(fn -> Cache.fetch_token() end)
-            end
-
-          await_cache_queue(callers - 1)
+          others = spawn_queued_callers(callers - 1)
           send(source_pid, :release_source)
 
           results = Enum.map([first | others], &Task.await(&1, 5_000))
@@ -510,18 +508,46 @@ defmodule MegasPinakas.Auth.CacheTest do
       pid_file =
         Path.join(System.tmp_dir!(), "mp_gcloud_test_#{System.unique_integer([:positive])}")
 
-      try do
-        assert {:error, :gcloud_timeout} =
-                 Auth.run_gcloud_port(sh, ["-c", "echo $$ > #{pid_file}; exec sleep 30"], 50)
+      tmp_file = pid_file <> ".tmp"
+      cmd = "echo $$ > #{tmp_file} && mv #{tmp_file} #{pid_file}; exec sleep 30"
 
-        if File.exists?(pid_file) do
-          child_pid = pid_file |> File.read!() |> String.trim()
-          {_out, exit_code} = System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true)
-          assert exit_code != 0
-        end
+      try do
+        assert {:error, :gcloud_timeout} = Auth.run_gcloud_port(sh, ["-c", cmd], 200)
+        assert File.exists?(pid_file)
+        child_pid = pid_file |> File.read!() |> String.trim()
+        assert child_pid =~ ~r/^\d+$/
+        assert wait_for_pid_exit(child_pid, System.monotonic_time(:millisecond) + 1_000)
       after
+        if File.exists?(pid_file) do
+          pid = pid_file |> File.read!() |> String.trim()
+          if pid =~ ~r/^\d+$/, do: System.cmd("kill", ["-KILL", pid], stderr_to_stdout: true)
+        end
+
+        File.rm(tmp_file)
         File.rm(pid_file)
       end
+    end
+
+    test "enforces hard deadline even under continuous stdout" do
+      sh = System.find_executable("sh")
+
+      assert {:error, :gcloud_timeout} =
+               Auth.run_gcloud_port(sh, ["-c", "while true; do printf 'noise\\n'; done"], 100)
+    end
+  end
+
+  defp wait_for_pid_exit(child_pid, deadline) do
+    case System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true) do
+      {_out, code} when code != 0 ->
+        true
+
+      {_out, 0} ->
+        if System.monotonic_time(:millisecond) < deadline do
+          :erlang.yield()
+          wait_for_pid_exit(child_pid, deadline)
+        else
+          false
+        end
     end
   end
 

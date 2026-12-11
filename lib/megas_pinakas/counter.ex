@@ -291,6 +291,10 @@ defmodule MegasPinakas.Counter do
         opts \\ []
       )
       when is_integer(amount) do
+    read_fun = Keyword.get(opts, :read_fun, &MegasPinakas.read_row/5)
+    cas_fun = Keyword.get(opts, :cas_fun, &MegasPinakas.check_and_mutate_row/8)
+    rpc_opts = Keyword.drop(opts, [:read_fun, :cas_fun])
+
     target = %{
       project: project,
       instance: instance,
@@ -298,7 +302,9 @@ defmodule MegasPinakas.Counter do
       row_key: row_key,
       family: family,
       qualifier: qualifier,
-      opts: opts
+      opts: rpc_opts,
+      read_fun: read_fun,
+      cas_fun: cas_fun
     }
 
     cas_increment(target, amount, @cas_attempts)
@@ -311,7 +317,7 @@ defmodule MegasPinakas.Counter do
     %{family: family, qualifier: qualifier, opts: opts} = target
     read_opts = Keyword.put(opts, :filter, latest_cell_filter(family, qualifier, []))
 
-    with {:ok, row} <- MegasPinakas.read_row(project, instance, table, row_key, read_opts),
+    with {:ok, row} <- target.read_fun.(project, instance, table, row_key, read_opts),
          old_bytes when is_binary(old_bytes) <- MegasPinakas.get_cell(row, family, qualifier),
          {:ok, old} <- Types.decode(:integer, old_bytes),
          {:ok, new_value} <- checked_add(old, amount) do
@@ -347,7 +353,7 @@ defmodule MegasPinakas.Counter do
         Filter.value_range_filter(start_value_closed: old_bytes, end_value_closed: old_bytes)
       ])
 
-    MegasPinakas.check_and_mutate_row(
+    target.cas_fun.(
       target.project,
       target.instance,
       target.table,
@@ -428,9 +434,12 @@ defmodule MegasPinakas.Counter do
     end
   end
 
-  defp extract_all_counter_values(%{row: nil}, _counters), do: {:ok, %{}}
+  @doc false
+  @spec extract_all_counter_values(map(), [{String.t(), String.t(), integer()}]) ::
+          {:ok, map()} | {:error, term()}
+  def extract_all_counter_values(%{row: nil}, _counters), do: {:ok, %{}}
 
-  defp extract_all_counter_values(%{row: row}, counters) do
+  def extract_all_counter_values(%{row: row}, counters) do
     Enum.reduce_while(counters, {:ok, %{}}, fn {family, qualifier, _amount}, {:ok, acc} ->
       key = "#{family}:#{qualifier}"
 

@@ -335,22 +335,47 @@ defmodule MegasPinakas.AdminTest do
       assert rem1 > 0 and rem1 <= 500
       assert rem2 > 0 and rem2 <= rem1
     end
+
+    test "normalizes :deadline_exceeded to {:error, :timeout} once deadline has elapsed" do
+      get_fun = fn _name, remaining ->
+        Process.sleep(remaining + 2)
+        {:error, {:deadline_exceeded, "deadline exceeded"}}
+      end
+
+      assert Admin.wait_operation("operations/timeout-1",
+               get_fun: get_fun,
+               poll_interval: 1,
+               timeout: 10
+             ) == {:error, :timeout}
+    end
   end
 
-  describe "GC rule validation" do
+  describe "GC rule and table creation validation" do
     test "max_versions_gc_rule/1 and max_age_gc_rule/1 reject non-positive values" do
       for bad <- [0, -1, "1"] do
         assert_raise FunctionClauseError, fn -> Admin.max_versions_gc_rule(bad) end
         assert_raise FunctionClauseError, fn -> Admin.max_age_gc_rule(bad) end
       end
     end
+
+    test "create_table/4 rejects invalid table_id and struct :column_families before RPC" do
+      for bad <- ["", ".", "..", "-", "a/b"] do
+        assert_raise ArgumentError, fn -> Admin.create_table("p", "i", bad) end
+      end
+
+      assert_raise ArgumentError, ~r/:column_families must be a map/, fn ->
+        Admin.create_table("p", "i", "t", column_families: ~D[2026-01-01])
+      end
+    end
   end
 
   describe "get_operation/2 name validation" do
-    test "rejects empty, malformed, and path-traversal operation names" do
+    test "rejects empty, malformed, wildcard, and path-traversal operation names" do
       for bad <- [
             "",
             "operations/",
+            "operations/-",
+            "projects/-/operations/1",
             "operations/a//b",
             "operations/../x",
             "operations/a\0b",

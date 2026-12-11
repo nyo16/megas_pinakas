@@ -49,8 +49,11 @@ defmodule MegasPinakas.Client do
       the server answered with an error.
     * `[:megas_pinakas, :request, :exception]` — measurements `%{duration: native}`,
       metadata `%{pool: atom, kind: :error | :exit | :throw, reason: term,
-      stacktrace: list}`. `reason` is the raw exception struct (or exit/throw
-      value), not a string. Emitted when the operation itself blew up.
+      stacktrace: list}`. `stacktrace` argument lists are scrubbed to integer
+      arities; `reason` is the raw exception struct (or exit/throw value) and is
+      not redacted, so telemetry handlers should avoid logging `reason` verbatim
+      if sensitive data could appear in an exception message. Emitted when the
+      operation itself blew up.
   """
 
   alias MegasPinakas.Response

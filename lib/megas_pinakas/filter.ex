@@ -625,6 +625,10 @@ defmodule MegasPinakas.Filter do
   (`\ . + * ? ( ) | [ ] { } ^ $`) and hex-escapes control bytes and invalid
   UTF-8 bytes as `\xHH`.
 
+  Note: RE2's `\xHH` escapes for bytes `0x80..0xFF` match Unicode code points
+  in UTF-8 mode rather than raw bytes. For arbitrary non-UTF-8 binary row-key
+  prefixes, prefer `MegasPinakas.row_range_prefix/1`.
+
   ## Examples
 
       iex> MegasPinakas.Filter.escape_re2("user#a.b c")

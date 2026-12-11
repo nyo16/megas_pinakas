@@ -614,6 +614,9 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec create_app_profile_request(String.t(), String.t(), String.t(), keyword()) ::
           CreateAppProfileRequest.t()
   def create_app_profile_request(project_id, instance_id, app_profile_id, opts) do
+    parent = Config.instance_path(project_id, instance_id)
+    _ = Config.app_profile_path(project_id, instance_id, app_profile_id)
+
     routing_policy =
       case routing_policy!(opts) do
         nil -> {:multi_cluster_routing_use_any, %AppProfile.MultiClusterRoutingUseAny{}}
@@ -626,7 +629,7 @@ defmodule MegasPinakas.InstanceAdmin do
     }
 
     %CreateAppProfileRequest{
-      parent: Config.instance_path(project_id, instance_id),
+      parent: parent,
       app_profile_id: app_profile_id,
       app_profile: app_profile,
       ignore_warnings: Keyword.get(opts, :ignore_warnings, false)
@@ -870,28 +873,15 @@ defmodule MegasPinakas.InstanceAdmin do
     end
   end
 
-  defp autoscaling_config!(config) when is_map(config) do
+  defp autoscaling_config!(config) when is_map(config) and not is_struct(config) do
     min_nodes = fetch_positive_int!(config, :min_serve_nodes)
     max_nodes = fetch_positive_int!(config, :max_serve_nodes)
     cpu = fetch_positive_int!(config, :cpu_utilization_percent)
-
-    storage =
-      case {Map.fetch(config, :storage_utilization_gib_per_node),
-            Map.fetch(config, "storage_utilization_gib_per_node")} do
-        {{:ok, value}, _} -> value
-        {:error, {:ok, value}} -> value
-        {:error, :error} -> nil
-      end
+    storage = fetch_optional_positive_int!(config, :storage_utilization_gib_per_node)
 
     if max_nodes < min_nodes do
       raise ArgumentError,
             ":autoscaling max_serve_nodes (#{max_nodes}) must be >= min_serve_nodes (#{min_nodes})"
-    end
-
-    unless is_nil(storage) or (is_integer(storage) and storage > 0) do
-      raise ArgumentError,
-            ":autoscaling storage_utilization_gib_per_node must be a positive integer, " <>
-              "got: #{inspect(storage)}"
     end
 
     %Cluster.ClusterAutoscalingConfig{
@@ -910,6 +900,22 @@ defmodule MegasPinakas.InstanceAdmin do
     raise ArgumentError,
           ":autoscaling must be a map with :min_serve_nodes, :max_serve_nodes, and " <>
             ":cpu_utilization_percent, got: #{inspect(other)}"
+  end
+
+  defp fetch_optional_positive_int!(config, key) do
+    value =
+      case {Map.fetch(config, key), Map.fetch(config, Atom.to_string(key))} do
+        {{:ok, v}, _} -> v
+        {:error, {:ok, v}} -> v
+        {:error, :error} -> nil
+      end
+
+    unless is_nil(value) or (is_integer(value) and value > 0) do
+      raise ArgumentError,
+            ":autoscaling #{key} must be a positive integer, got: #{inspect(value)}"
+    end
+
+    value
   end
 
   defp fetch_positive_int!(config, key) do
@@ -951,13 +957,15 @@ defmodule MegasPinakas.InstanceAdmin do
     end
   end
 
-  defp single_cluster_routing!(config) when is_map(config) do
+  defp single_cluster_routing!(config) when is_map(config) and not is_struct(config) do
     cluster_id = config[:cluster_id] || config["cluster_id"]
 
     unless is_binary(cluster_id) and cluster_id != "" do
       raise ArgumentError,
             ":single_cluster_routing requires a non-empty :cluster_id, got: #{inspect(config)}"
     end
+
+    Config.validate_segment!(cluster_id, :cluster_id)
 
     allow_writes =
       case {Map.fetch(config, :allow_transactional_writes),

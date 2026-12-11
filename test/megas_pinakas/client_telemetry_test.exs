@@ -88,24 +88,31 @@ defmodule MegasPinakas.ClientTelemetryTest do
     test "the :exception event carries kind, the raw exception, and a scrubbed stacktrace" do
       secret_arg = "Bearer super-secret-token"
 
-      operation = fn _channel ->
-        # Trigger a Protocol.UndefinedError carrying secret_arg on frame 0 before scrubbing.
-        Enum.fetch!(secret_arg, 0)
-      end
-
-      Client.execute(operation)
+      # Named FunctionClauseError puts `[secret_arg]` on frame 0 before scrubbing.
+      Client.execute(fn _channel -> require_integer(secret_arg) end)
 
       assert [{:exception, measurements, metadata}] =
                collect_events() |> Enum.filter(&(elem(&1, 0) == :exception))
 
       assert is_integer(measurements.duration)
       assert metadata.kind == :error
-      assert %Protocol.UndefinedError{} = metadata.reason
+      assert %FunctionClauseError{} = metadata.reason
       assert is_list(metadata.stacktrace) and metadata.stacktrace != []
       assert metadata.pool == Client.default_pool()
       refute inspect(metadata.stacktrace) =~ secret_arg
+      assert [{__MODULE__, :require_integer, 1, _} | _] = metadata.stacktrace
 
-      assert Enum.all?(metadata.stacktrace, fn frame ->
+      # Anonymous-function FunctionClauseError puts `{fun, [secret_arg], meta}` on frame 0.
+      anon = fn x when is_integer(x) -> x end
+      Client.execute(fn _channel -> anon.(secret_arg) end)
+
+      assert [{:exception, _measurements, anon_meta}] =
+               collect_events() |> Enum.filter(&(elem(&1, 0) == :exception))
+
+      assert %FunctionClauseError{} = anon_meta.reason
+      refute inspect(anon_meta.stacktrace) =~ secret_arg
+
+      assert Enum.all?(anon_meta.stacktrace, fn frame ->
                arity = elem(frame, tuple_size(frame) - 2)
                is_integer(arity)
              end)
@@ -235,6 +242,8 @@ defmodule MegasPinakas.ClientTelemetryTest do
       end
     end
   end
+
+  defp require_integer(x) when is_integer(x), do: x
 
   describe "read_rows/4 stream failures" do
     test "an assembly error surfaces as an error tuple, not {:ok, partial}" do

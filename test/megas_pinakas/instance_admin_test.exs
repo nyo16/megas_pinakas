@@ -448,6 +448,30 @@ defmodule MegasPinakas.InstanceAdminTest do
         end
       end
     end
+
+    test "rejects invalid app_profile_id, cluster_id segments, and struct configs" do
+      assert_raise ArgumentError, fn ->
+        InstanceAdmin.create_app_profile_request(@project, @instance, "../bad", [])
+      end
+
+      assert_raise ArgumentError, fn ->
+        InstanceAdmin.create_app_profile_request(@project, @instance, @profile,
+          single_cluster_routing: %{cluster_id: "a/b"}
+        )
+      end
+
+      assert_raise ArgumentError, ~r/:autoscaling must be a map/, fn ->
+        InstanceAdmin.partial_update_cluster_request(@project, @instance, @cluster,
+          autoscaling: ~D[2026-01-01]
+        )
+      end
+
+      assert_raise ArgumentError, ~r/:single_cluster_routing must be a map/, fn ->
+        InstanceAdmin.create_app_profile_request(@project, @instance, @profile,
+          single_cluster_routing: ~D[2026-01-01]
+        )
+      end
+    end
   end
 end
 

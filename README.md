@@ -67,14 +67,20 @@ An unparsable value (`host:abc`, `host:`, `:8086`, unbracketed IPv6) raises
 
 `config :megas_pinakas, GrpcConnectionPool, ...` (see
 `GrpcConnectionPool.Config.from_env/2`) configures the **Data** pool
-(`pool.name` is forced to `MegasPinakas.ConnectionPool`). Any non-`:local`
-endpoint must specify valid TLS (`:ssl` non-empty keyword list or non-empty
-`:credentials`); omitting TLS or passing `ssl: []` raises `ArgumentError` at
-boot. The **Admin** pool (`MegasPinakas.AdminConnectionPool`) inherits TLS,
-connection, interceptor, and pool settings from this key, overriding only
-`endpoint.host` to `bigtableadmin.googleapis.com` (or keeping the local host
-for `type: :local`). `BIGTABLE_EMULATOR_HOST` always takes precedence over both
-`GrpcConnectionPool` and `:emulator` across both pools and `emulator?/0`.
+(`pool.name` is forced to `MegasPinakas.ConnectionPool`). Place custom TLS
+configuration in `config/runtime.exs` (e.g.
+`ssl: GrpcConnectionPool.Config.default_production_ssl()`) rather than
+compile-time `config/prod.exs` so releases load the runtime CA store and avoid
+unserializable hostname-check functions in `sys.config`. Any non-`:local`
+endpoint must specify verified TLS (`:ssl` non-empty keyword list or
+`%GRPC.Credential{}` with non-empty `:ssl`, without `verify: :verify_none`);
+omitting TLS, passing `ssl: []`, or passing `credentials: false` raises
+`ArgumentError` at boot. The **Admin** pool (`MegasPinakas.AdminConnectionPool`)
+inherits TLS, connection, interceptor, and pool settings from this key,
+overriding only `endpoint.host` to `bigtableadmin.googleapis.com` (or keeping
+the local host for `type: :local`). `BIGTABLE_EMULATOR_HOST` always takes
+precedence over both `GrpcConnectionPool` and `:emulator` across both pools and
+`emulator?/0`.
 
 > **Note on `grpc` client pooling:** Do not enable `grpc`'s built-in
 > `pool_enabled: true` alongside `MegasPinakas` — `MegasPinakas` already manages
@@ -175,10 +181,10 @@ A refresh failure is cached for 5 seconds, so a broken credential does not
 re-run the token source (or log) on every RPC; `MegasPinakas.Auth.Cache.invalidate/1`
 clears it once the credential is fixed. Failure reasons you may see:
 `{:token_source_error, msg}`, `{:token_source_exit, kind, reason}`,
-`{:invalid_token_source_result, term}`, `{:goth_exit, {:noproc, _}}` (Goth
-process not started under that name), `:goth_not_available`,
+`{:invalid_token_source_result, shape}` (structural shape only — raw values are
+redacted), `{:goth_error, reason}`, `{:goth_exit, {:noproc, _}}` (Goth process
+not started under that name), `:goth_not_available`, `:token_refresh_timeout`,
 `:gcloud_fallback_disabled`, `:gcloud_timeout`.
-
 ### Custom token sources
 
 If Goth does not fit your setup (workload identity federation, a shared token

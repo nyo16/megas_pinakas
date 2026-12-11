@@ -591,28 +591,32 @@ defmodule MegasPinakas.Streaming do
   end
 
   defp retry_batch(state, attempt, reason, cursor) do
-    Logger.warning(
-      "BigTable stream batch failed, retrying (#{attempt + 1}/#{state.max_retries}): " <>
-        inspect(reason)
-    )
+    case next_retry_state(state, cursor) do
+      :exhausted ->
+        :exhausted
 
-    :telemetry.execute(
-      [:megas_pinakas, :stream, :retry],
-      %{attempt: attempt + 1},
-      Map.put(state.metadata, :reason, reason)
-    )
+      {:ok, next_state} ->
+        Logger.warning(
+          "BigTable stream batch failed, retrying (#{attempt + 1}/#{state.max_retries}): " <>
+            inspect(reason)
+        )
 
-    Process.sleep(backoff_ms(attempt))
+        :telemetry.execute(
+          [:megas_pinakas, :stream, :retry],
+          %{attempt: attempt + 1},
+          Map.put(state.metadata, :reason, reason)
+        )
 
-    if is_binary(cursor) and cursor != "" do
-      case advance_state_row_set(state, cursor) do
-        {:ok, next_state} -> fetch_batch(next_state, attempt + 1)
-        :exhausted -> :exhausted
-      end
-    else
-      fetch_batch(state, attempt + 1)
+        Process.sleep(backoff_ms(attempt))
+        fetch_batch(next_state, attempt + 1)
     end
   end
+
+  defp next_retry_state(state, cursor) when is_binary(cursor) and cursor != "" do
+    advance_state_row_set(state, cursor)
+  end
+
+  defp next_retry_state(state, _cursor), do: {:ok, state}
 
   defp normalize_read_result({:ok, rows, cursor}), do: {:ok, rows, cursor}
   defp normalize_read_result({:ok, rows}), do: {:ok, rows, nil}

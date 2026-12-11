@@ -58,12 +58,12 @@ Hardening, security, correctness, and test-isolation release (targeting `0.8.0`)
   timeout; `Auth.Cache` no longer bypasses the cache on `:timeout` (returns
   `{:error, :token_refresh_timeout}`) and tracks negative-cache TTL with
   monotonic time.
-- Updated `config/runtime.exs` to resolve `MEGAS_PINAKAS_GOTH_NAME` via
-  `Module.concat/1` (handling optional `Elixir.` prefix) and validate
-  `MEGAS_PINAKAS_POOL_SIZE` as a positive integer.
+- Updated this repository's `config/runtime.exs` to validate
+  `MEGAS_PINAKAS_GOTH_NAME` as an Elixir module name via `Module.concat/1` and
+  `MEGAS_PINAKAS_POOL_SIZE` as a positive integer (downstream Hex consumers
+  configure `:goth` and `:default_pool_size` in their own `config/runtime.exs`).
 - Hardened GitHub Actions CI: pinned actions to 40-char commit SHAs with
   `persist-credentials: false`, added `environment: hex-publish`, replaced
-  `sed` version mutation with strict SemVer tag verification, added
   `mix docs --warnings-as-errors` and `mix hex.audit`, and pinned the emulator
   Docker image (`google/cloud-sdk:489.0.0-emulators`).
 - Updated dependencies (`grpc_connection_pool ~> 0.5.8` and direct runtime
