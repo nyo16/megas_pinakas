@@ -85,8 +85,13 @@ defmodule MegasPinakas.ClientTelemetryTest do
       """
     end
 
-    test "the :exception event carries kind, the raw exception, and a stacktrace" do
-      operation = fn _channel -> raise ArgumentError, "consumption exploded" end
+    test "the :exception event carries kind, the raw exception, and a scrubbed stacktrace" do
+      secret_arg = "Bearer super-secret-token"
+
+      operation = fn _channel ->
+        # Trigger a Protocol.UndefinedError carrying secret_arg on frame 0 before scrubbing.
+        Enum.fetch!(secret_arg, 0)
+      end
 
       Client.execute(operation)
 
@@ -95,9 +100,15 @@ defmodule MegasPinakas.ClientTelemetryTest do
 
       assert is_integer(measurements.duration)
       assert metadata.kind == :error
-      assert %ArgumentError{message: "consumption exploded"} = metadata.reason
+      assert %Protocol.UndefinedError{} = metadata.reason
       assert is_list(metadata.stacktrace) and metadata.stacktrace != []
       assert metadata.pool == Client.default_pool()
+      refute inspect(metadata.stacktrace) =~ secret_arg
+
+      assert Enum.all?(metadata.stacktrace, fn frame ->
+               arity = elem(frame, tuple_size(frame) - 2)
+               is_integer(arity)
+             end)
     end
 
     test "an operation that exits is contained and reported with kind: :exit" do
@@ -181,14 +192,24 @@ defmodule MegasPinakas.ClientTelemetryTest do
     end
 
     test "an auth failure is a :stop with result {:error, :auth_error}" do
-      goth = Application.fetch_env(:megas_pinakas, :goth)
-      emulator = Application.fetch_env(:megas_pinakas, :emulator)
-      fallback = Application.fetch_env(:megas_pinakas, :allow_gcloud_auth_fallback)
+      saved =
+        for key <- [
+              :goth,
+              :emulator,
+              :allow_gcloud_auth_fallback,
+              :token_source,
+              GrpcConnectionPool
+            ] do
+          {key, Application.fetch_env(:megas_pinakas, key)}
+        end
+
       env_host = System.get_env("BIGTABLE_EMULATOR_HOST")
 
       Application.put_env(:megas_pinakas, :goth, :no_such_goth_process)
       Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
       Application.delete_env(:megas_pinakas, :emulator)
+      Application.delete_env(:megas_pinakas, :token_source)
+      Application.delete_env(:megas_pinakas, GrpcConnectionPool)
       System.delete_env("BIGTABLE_EMULATOR_HOST")
       Cache.invalidate()
 
@@ -202,11 +223,7 @@ defmodule MegasPinakas.ClientTelemetryTest do
         assert [{:stop, _measurements, %{result: {:error, :auth_error}}}] =
                  Enum.filter(events, &(elem(&1, 0) == :stop))
       after
-        for {key, original} <- [
-              goth: goth,
-              emulator: emulator,
-              allow_gcloud_auth_fallback: fallback
-            ] do
+        for {key, original} <- saved do
           case original do
             {:ok, value} -> Application.put_env(:megas_pinakas, key, value)
             :error -> Application.delete_env(:megas_pinakas, key)

@@ -47,9 +47,9 @@ config :megas_pinakas, :default_pool_size, 10
 #     ping_interval: 25_000
 #   ]
 #
-# This key configures only the Data API pool. The Admin API pool
-# (MegasPinakas.AdminConnectionPool, bigtableadmin.googleapis.com) is always
-# built from :default_pool_size and the emulator settings.
+# The Admin API pool (MegasPinakas.AdminConnectionPool, bigtableadmin.googleapis.com)
+# inherits TLS, connection, interceptor, and pool settings from this key when set
+# (overriding only endpoint.host and pool.name).
 
 # Logger configuration
 config :logger, level: :info

@@ -96,18 +96,20 @@ defmodule MegasPinakas.Admin do
   @spec create_table(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %Table{}} | {:error, term()}
   def create_table(project_id, instance_id, table_id, opts \\ []) do
+    parent = Config.instance_path(project_id, instance_id)
     column_families = build_column_families(Keyword.get(opts, :column_families, %{}))
     initial_splits = build_initial_splits(Keyword.get(opts, :initial_splits, []))
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
       request = %CreateTableRequest{
-        parent: Config.instance_path(project_id, instance_id),
+        parent: parent,
         table_id: table_id,
         table: %Table{column_families: column_families},
         initial_splits: initial_splits
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.create_table(channel, request, auth_opts)
     end
 
@@ -130,15 +132,18 @@ defmodule MegasPinakas.Admin do
   @spec list_tables(String.t(), String.t(), keyword()) ::
           {:ok, %ListTablesResponse{}} | {:error, term()}
   def list_tables(project_id, instance_id, opts \\ []) do
+    parent = Config.instance_path(project_id, instance_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %ListTablesRequest{
-        parent: Config.instance_path(project_id, instance_id),
+        parent: parent,
         view: Keyword.get(opts, :view, :NAME_ONLY),
         page_size: Keyword.get(opts, :page_size, 0),
         page_token: Keyword.get(opts, :page_token, "")
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.list_tables(channel, request, auth_opts)
     end
 
@@ -159,13 +164,16 @@ defmodule MegasPinakas.Admin do
   @spec get_table(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %Table{}} | {:error, term()}
   def get_table(project_id, instance_id, table_id, opts \\ []) do
+    name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %GetTableRequest{
-        name: Config.table_path(project_id, instance_id, table_id),
+        name: name,
         view: Keyword.get(opts, :view, :SCHEMA_VIEW)
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.get_table(channel, request, auth_opts)
     end
 
@@ -179,15 +187,18 @@ defmodule MegasPinakas.Admin do
 
       {:ok, _} = MegasPinakas.Admin.delete_table("project", "instance", "my-table")
   """
-  @spec delete_table(String.t(), String.t(), String.t()) ::
+  @spec delete_table(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, term()}
-  def delete_table(project_id, instance_id, table_id) do
+  def delete_table(project_id, instance_id, table_id, opts \\ []) do
+    name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %DeleteTableRequest{
-        name: Config.table_path(project_id, instance_id, table_id)
+        name: name
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.delete_table(channel, request, auth_opts)
     end
 
@@ -201,13 +212,13 @@ defmodule MegasPinakas.Admin do
 
       # Add a column family
       modifications = [
-        MegasPinakas.Admin.create_column_family("new_cf", max_versions_gc_rule(1))
+        MegasPinakas.Admin.create_column_family("new_cf", MegasPinakas.Admin.max_versions_gc_rule(1))
       ]
       {:ok, table} = MegasPinakas.Admin.modify_column_families("project", "instance", "table", modifications)
 
       # Update a column family
       modifications = [
-        MegasPinakas.Admin.update_column_family("cf", max_age_gc_rule(86400))
+        MegasPinakas.Admin.update_column_family("cf", MegasPinakas.Admin.max_age_gc_rule(86400))
       ]
       {:ok, table} = MegasPinakas.Admin.modify_column_families("project", "instance", "table", modifications)
 
@@ -221,16 +232,20 @@ defmodule MegasPinakas.Admin do
           String.t(),
           String.t(),
           String.t(),
-          [%ModifyColumnFamiliesRequest.Modification{}]
+          [%ModifyColumnFamiliesRequest.Modification{}],
+          keyword()
         ) :: {:ok, %Table{}} | {:error, term()}
-  def modify_column_families(project_id, instance_id, table_id, modifications) do
+  def modify_column_families(project_id, instance_id, table_id, modifications, opts \\ []) do
+    name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %ModifyColumnFamiliesRequest{
-        name: Config.table_path(project_id, instance_id, table_id),
+        name: name,
         modifications: modifications
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.modify_column_families(channel, request, auth_opts)
     end
 
@@ -262,6 +277,9 @@ defmodule MegasPinakas.Admin do
   @spec drop_row_range(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, :no_target | term()}
   def drop_row_range(project_id, instance_id, table_id, opts \\ []) do
+    name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     case drop_row_range_target(opts) do
       nil ->
         {:error, :no_target}
@@ -269,11 +287,11 @@ defmodule MegasPinakas.Admin do
       target ->
         operation = fn channel ->
           request = %DropRowRangeRequest{
-            name: Config.table_path(project_id, instance_id, table_id),
+            name: name,
             target: target
           }
 
-          auth_opts = Auth.request_opts()
+          auth_opts = Auth.request_opts(timeout: timeout)
           Stub.drop_row_range(channel, request, auth_opts)
         end
 
@@ -305,23 +323,49 @@ defmodule MegasPinakas.Admin do
   @spec create_backup(String.t(), String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Operation.t()} | {:error, term()}
   def create_backup(project_id, instance_id, cluster_id, backup_id, source_table_id, opts \\ []) do
+    request =
+      create_backup_request(project_id, instance_id, cluster_id, backup_id, source_table_id, opts)
+
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
-      backup = %Backup{
-        source_table: Config.table_path(project_id, instance_id, source_table_id),
-        expire_time: Keyword.get(opts, :expire_time)
-      }
-
-      request = %CreateBackupRequest{
-        parent: Config.cluster_path(project_id, instance_id, cluster_id),
-        backup_id: backup_id,
-        backup: backup
-      }
-
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.create_backup(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec create_backup_request(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          keyword()
+        ) :: CreateBackupRequest.t()
+  def create_backup_request(project_id, instance_id, cluster_id, backup_id, source_table_id, opts) do
+    expire_time =
+      case Keyword.get(opts, :expire_time) do
+        %Google.Protobuf.Timestamp{} = ts ->
+          ts
+
+        other ->
+          raise ArgumentError,
+                "create_backup/6 requires :expire_time as a %Google.Protobuf.Timestamp{}, " <>
+                  "got: #{inspect(other)}"
+      end
+
+    parent = Config.cluster_path(project_id, instance_id, cluster_id)
+    source_table = Config.table_path(project_id, instance_id, source_table_id)
+    _ = Config.backup_path(project_id, instance_id, cluster_id, backup_id)
+
+    %CreateBackupRequest{
+      parent: parent,
+      backup_id: backup_id,
+      backup: %Backup{source_table: source_table, expire_time: expire_time}
+    }
   end
 
   @doc """
@@ -331,23 +375,29 @@ defmodule MegasPinakas.Admin do
 
       {:ok, backup} = MegasPinakas.Admin.get_backup("project", "instance", "cluster", "my-backup")
   """
-  @spec get_backup(String.t(), String.t(), String.t(), String.t()) ::
+  @spec get_backup(String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %Backup{}} | {:error, term()}
-  def get_backup(project_id, instance_id, cluster_id, backup_id) do
-    operation = fn channel ->
-      request = %GetBackupRequest{
-        name: Config.backup_path(project_id, instance_id, cluster_id, backup_id)
-      }
+  def get_backup(project_id, instance_id, cluster_id, backup_id, opts \\ []) do
+    request = get_backup_request(project_id, instance_id, cluster_id, backup_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.get_backup(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
   end
 
+  @doc false
+  @spec get_backup_request(String.t(), String.t(), String.t(), String.t()) :: GetBackupRequest.t()
+  def get_backup_request(project_id, instance_id, cluster_id, backup_id) do
+    %GetBackupRequest{name: Config.backup_path(project_id, instance_id, cluster_id, backup_id)}
+  end
+
   @doc """
-  Lists backups in a cluster.
+  Lists backups in a cluster, or across all clusters in the instance when
+  `cluster_id` is `:all`.
 
   ## Options
 
@@ -359,24 +409,39 @@ defmodule MegasPinakas.Admin do
   ## Examples
 
       {:ok, response} = MegasPinakas.Admin.list_backups("project", "instance", "cluster")
+      {:ok, response} = MegasPinakas.Admin.list_backups("project", "instance", :all)
   """
-  @spec list_backups(String.t(), String.t(), String.t(), keyword()) ::
+  @spec list_backups(String.t(), String.t(), String.t() | :all, keyword()) ::
           {:ok, %ListBackupsResponse{}} | {:error, term()}
   def list_backups(project_id, instance_id, cluster_id, opts \\ []) do
-    operation = fn channel ->
-      request = %ListBackupsRequest{
-        parent: Config.cluster_path(project_id, instance_id, cluster_id),
-        filter: Keyword.get(opts, :filter, ""),
-        order_by: Keyword.get(opts, :order_by, ""),
-        page_size: Keyword.get(opts, :page_size, 0),
-        page_token: Keyword.get(opts, :page_token, "")
-      }
+    request = list_backups_request(project_id, instance_id, cluster_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.list_backups(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec list_backups_request(String.t(), String.t(), String.t() | :all, keyword()) ::
+          ListBackupsRequest.t()
+  def list_backups_request(project_id, instance_id, cluster_id, opts \\ []) do
+    parent =
+      case cluster_id do
+        :all -> "#{Config.instance_path(project_id, instance_id)}/clusters/-"
+        id -> Config.cluster_path(project_id, instance_id, id)
+      end
+
+    %ListBackupsRequest{
+      parent: parent,
+      filter: Keyword.get(opts, :filter, ""),
+      order_by: Keyword.get(opts, :order_by, ""),
+      page_size: Keyword.get(opts, :page_size, 0),
+      page_token: Keyword.get(opts, :page_token, "")
+    }
   end
 
   @doc """
@@ -386,19 +451,25 @@ defmodule MegasPinakas.Admin do
 
       {:ok, _} = MegasPinakas.Admin.delete_backup("project", "instance", "cluster", "my-backup")
   """
-  @spec delete_backup(String.t(), String.t(), String.t(), String.t()) ::
+  @spec delete_backup(String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, term()}
-  def delete_backup(project_id, instance_id, cluster_id, backup_id) do
-    operation = fn channel ->
-      request = %DeleteBackupRequest{
-        name: Config.backup_path(project_id, instance_id, cluster_id, backup_id)
-      }
+  def delete_backup(project_id, instance_id, cluster_id, backup_id, opts \\ []) do
+    request = delete_backup_request(project_id, instance_id, cluster_id, backup_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.delete_backup(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec delete_backup_request(String.t(), String.t(), String.t(), String.t()) ::
+          DeleteBackupRequest.t()
+  def delete_backup_request(project_id, instance_id, cluster_id, backup_id) do
+    %DeleteBackupRequest{name: Config.backup_path(project_id, instance_id, cluster_id, backup_id)}
   end
 
   @doc """
@@ -413,21 +484,33 @@ defmodule MegasPinakas.Admin do
         "project", "instance", "restored-table", "cluster", "my-backup")
       {:ok, table} = MegasPinakas.Admin.wait_operation(operation)
   """
-  @spec restore_table(String.t(), String.t(), String.t(), String.t(), String.t()) ::
+  @spec restore_table(String.t(), String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Operation.t()} | {:error, term()}
-  def restore_table(project_id, instance_id, table_id, cluster_id, backup_id) do
-    operation = fn channel ->
-      request = %RestoreTableRequest{
-        parent: Config.instance_path(project_id, instance_id),
-        table_id: table_id,
-        source: {:backup, Config.backup_path(project_id, instance_id, cluster_id, backup_id)}
-      }
+  def restore_table(project_id, instance_id, table_id, cluster_id, backup_id, opts \\ []) do
+    request = restore_table_request(project_id, instance_id, table_id, cluster_id, backup_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.restore_table(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec restore_table_request(String.t(), String.t(), String.t(), String.t(), String.t()) ::
+          RestoreTableRequest.t()
+  def restore_table_request(project_id, instance_id, table_id, cluster_id, backup_id) do
+    parent = Config.instance_path(project_id, instance_id)
+    _ = Config.table_path(project_id, instance_id, table_id)
+    backup = Config.backup_path(project_id, instance_id, cluster_id, backup_id)
+
+    %RestoreTableRequest{
+      parent: parent,
+      table_id: table_id,
+      source: {:backup, backup}
+    }
   end
 
   # ============================================================================
@@ -443,12 +526,15 @@ defmodule MegasPinakas.Admin do
       {:ok, %Google.Longrunning.Operation{done: done}} =
         MegasPinakas.Admin.get_operation(operation.name)
   """
-  @spec get_operation(String.t()) :: {:ok, Operation.t()} | {:error, term()}
-  def get_operation(operation_name) when is_binary(operation_name) do
+  @spec get_operation(String.t(), keyword()) :: {:ok, Operation.t()} | {:error, term()}
+  def get_operation(operation_name, opts \\ []) when is_binary(operation_name) do
+    validate_operation_name!(operation_name)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %GetOperationRequest{name: operation_name}
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Operations.Stub.get_operation(channel, request, auth_opts)
     end
 
@@ -500,15 +586,52 @@ defmodule MegasPinakas.Admin do
   def wait_operation(%Operation{name: name}, opts), do: wait_operation(name, opts)
 
   def wait_operation(operation_name, opts) when is_binary(operation_name) do
+    validate_operation_name!(operation_name)
     {poll_interval, timeout} = validate_wait_opts!(opts)
 
     # `:get_fun` is an undocumented seam so the polling loop can be tested
-    # without a server that produces slow operations.
-    get_fun = Keyword.get(opts, :get_fun, &get_operation/1)
+    # without a server that produces slow operations. Accepts 1-arity
+    # `(name)` or 2-arity `(name, remaining_timeout_ms)`.
+    get_fun =
+      Keyword.get(opts, :get_fun, fn name, remaining ->
+        get_operation(name, timeout: remaining)
+      end)
+
     deadline = System.monotonic_time(:millisecond) + timeout
 
     poll_operation(operation_name, get_fun, poll_interval, deadline)
   end
+
+  defp validate_operation_name!(name) when is_binary(name) do
+    segments = String.split(name, "/")
+
+    valid_segments? =
+      Enum.all?(segments, fn seg ->
+        seg != "" and seg not in [".", ".."] and not contains_control_byte?(seg)
+      end)
+
+    valid_shape? =
+      case segments do
+        ["operations", _ | _] ->
+          true
+
+        ["projects", _project | rest] ->
+          match?([_, _ | _], Enum.drop_while(rest, &(&1 != "operations")))
+
+        _ ->
+          false
+      end
+
+    unless valid_segments? and valid_shape? do
+      raise ArgumentError, "invalid operation name: #{inspect(name)}"
+    end
+
+    :ok
+  end
+
+  defp contains_control_byte?(<<>>), do: false
+  defp contains_control_byte?(<<b, _::binary>>) when b < 0x20 or b == 0x7F, do: true
+  defp contains_control_byte?(<<_, rest::binary>>), do: contains_control_byte?(rest)
 
   defp validate_wait_opts!(opts) do
     poll_interval = Keyword.get(opts, :poll_interval, @default_poll_interval)
@@ -527,24 +650,42 @@ defmodule MegasPinakas.Admin do
   end
 
   defp poll_operation(name, get_fun, poll_interval, deadline) do
-    case get_fun.(name) do
-      {:ok, %Operation{done: true} = operation} ->
-        resolve_operation(operation)
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-      {:ok, %Operation{}} ->
-        remaining = deadline - System.monotonic_time(:millisecond)
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      case invoke_get_fun(get_fun, name, remaining) do
+        {:ok, %Operation{done: true} = operation} ->
+          resolve_operation(operation)
 
-        if remaining <= 0 do
-          {:error, :timeout}
-        else
-          Process.sleep(min(poll_interval, remaining))
-          poll_operation(name, get_fun, poll_interval, deadline)
-        end
+        {:ok, %Operation{}} ->
+          sleep_and_repoll(name, get_fun, poll_interval, deadline)
 
-      {:error, _reason} = error ->
-        error
+        {:error, {:unavailable, _}} ->
+          sleep_and_repoll(name, get_fun, poll_interval, deadline)
+
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
+
+  defp sleep_and_repoll(name, get_fun, poll_interval, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      Process.sleep(min(poll_interval, remaining))
+      poll_operation(name, get_fun, poll_interval, deadline)
+    end
+  end
+
+  defp invoke_get_fun(get_fun, name, _remaining) when is_function(get_fun, 1), do: get_fun.(name)
+
+  defp invoke_get_fun(get_fun, name, remaining) when is_function(get_fun, 2),
+    do: get_fun.(name, remaining)
 
   defp resolve_operation(%Operation{result: {:error, %Google.Rpc.Status{} = status}}) do
     {:error, {Response.status_to_atom(status.code), status.message}}
@@ -571,7 +712,7 @@ defmodule MegasPinakas.Admin do
 
   ## Examples
 
-      MegasPinakas.Admin.create_column_family("cf", max_versions_gc_rule(1))
+      MegasPinakas.Admin.create_column_family("cf", MegasPinakas.Admin.max_versions_gc_rule(1))
   """
   @spec create_column_family(String.t(), %GcRule{} | nil) ::
           %ModifyColumnFamiliesRequest.Modification{}
@@ -587,7 +728,7 @@ defmodule MegasPinakas.Admin do
 
   ## Examples
 
-      MegasPinakas.Admin.update_column_family("cf", max_age_gc_rule(86400))
+      MegasPinakas.Admin.update_column_family("cf", MegasPinakas.Admin.max_age_gc_rule(86400))
   """
   @spec update_column_family(String.t(), %GcRule{} | nil) ::
           %ModifyColumnFamiliesRequest.Modification{}
@@ -625,8 +766,9 @@ defmodule MegasPinakas.Admin do
       MegasPinakas.Admin.max_versions_gc_rule(1)  # Keep only latest version
       MegasPinakas.Admin.max_versions_gc_rule(3)  # Keep last 3 versions
   """
-  @spec max_versions_gc_rule(integer()) :: %GcRule{}
-  def max_versions_gc_rule(max_num_versions) do
+  @spec max_versions_gc_rule(pos_integer()) :: %GcRule{}
+  def max_versions_gc_rule(max_num_versions)
+      when is_integer(max_num_versions) and max_num_versions > 0 do
     %GcRule{rule: {:max_num_versions, max_num_versions}}
   end
 
@@ -640,8 +782,9 @@ defmodule MegasPinakas.Admin do
       MegasPinakas.Admin.max_age_gc_rule(86400)    # 1 day
       MegasPinakas.Admin.max_age_gc_rule(604800)   # 1 week
   """
-  @spec max_age_gc_rule(integer()) :: %GcRule{}
-  def max_age_gc_rule(max_age_seconds) do
+  @spec max_age_gc_rule(pos_integer()) :: %GcRule{}
+  def max_age_gc_rule(max_age_seconds)
+      when is_integer(max_age_seconds) and max_age_seconds > 0 do
     duration = %Google.Protobuf.Duration{
       seconds: max_age_seconds,
       nanos: 0

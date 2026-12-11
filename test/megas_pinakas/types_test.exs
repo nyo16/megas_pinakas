@@ -417,4 +417,40 @@ defmodule MegasPinakas.TypesTest do
       assert Types.decode(:integer, negative) == {:ok, -1}
     end
   end
+
+  describe "ETF compression bomb rejection and batch pre-validation" do
+    test "decode(:term, _) rejects compressed ETF payloads" do
+      compressed = :erlang.term_to_binary(%{a: String.duplicate("x", 10_000)}, [:compressed])
+      assert <<131, 80, _::binary>> = compressed
+      assert Types.decode(:term, compressed) == {:error, :unsafe_or_invalid_term}
+    end
+
+    test "read_cells/6 short-circuits on empty cell list without RPC" do
+      assert Types.read_cells("p", "i", "t", "r", []) == {:ok, %{}}
+    end
+
+    test "read_cells/6 validates cell specs and types before issuing any RPC" do
+      assert_raise ArgumentError, ~r/invalid cell spec/, fn ->
+        Types.read_cells("p", "i", "t", "r", [{:bogus, "cf", "col"}])
+      end
+
+      assert_raise ArgumentError, ~r/invalid cell spec/, fn ->
+        Types.read_cells("p", "i", "t", "r", [{:string, :not_binary, "col"}])
+      end
+    end
+
+    test "write_cells/6 validates types and values up front before issuing any RPC" do
+      assert_raise ArgumentError, ~r/invalid value/, fn ->
+        Types.write_cells("p", "i", "t", "r", [{:string, "cf", "name", 123}])
+      end
+
+      assert_raise ArgumentError, ~r/invalid value/, fn ->
+        Types.write_cells("p", "i", "t", "r", [{:binary, "cf", "bin", :atom}])
+      end
+
+      assert_raise ArgumentError, ~r/invalid cell spec/, fn ->
+        Types.write_cells("p", "i", "t", "r", [{:unknown, "cf", "col", "v"}])
+      end
+    end
+  end
 end

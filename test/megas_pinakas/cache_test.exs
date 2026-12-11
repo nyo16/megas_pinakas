@@ -9,7 +9,7 @@ defmodule MegasPinakas.CacheTest do
 
   alias MegasPinakas.Cache
   alias MegasPinakas.Test.Emulator
-
+  alias MegasPinakas.Types
   @moduletag :emulator
 
   @table "highlevel_cache_test"
@@ -31,6 +31,20 @@ defmodule MegasPinakas.CacheTest do
     do: Cache.get(Emulator.project(), Emulator.instance(), @table, key, opts)
 
   defp exists?(key), do: Cache.exists?(Emulator.project(), Emulator.instance(), @table, key)
+
+  defp put_expired(key, value) do
+    envelope = %{v: value, exp: System.system_time(:second) - 10}
+
+    Types.write_term(
+      Emulator.project(),
+      Emulator.instance(),
+      @table,
+      key,
+      "cache",
+      "value",
+      envelope
+    )
+  end
 
   describe "put/get roundtrip" do
     test "map with atom keys", %{key: key} do
@@ -74,17 +88,16 @@ defmodule MegasPinakas.CacheTest do
   end
 
   describe ":ttl" do
-    # ttl: 2 rather than 1: expiry is whole-second, so a 1 s entry written at
-    # S.999 is already expired at S+1.000 and the immediate read could flake.
-    test "entry is readable before expiry and absent after", %{key: key} do
-      assert {:ok, _} = put(key, "ephemeral", ttl: 2)
+    test "entry is readable before expiry and absent once expired", %{key: key} do
+      assert {:ok, _} = put(key, "ephemeral", ttl: 300)
       assert get(key) == {:ok, "ephemeral"}
       assert exists?(key) == {:ok, true}
 
-      Process.sleep(2100)
+      expired_key = key <> ":expired"
+      assert {:ok, _} = put_expired(expired_key, "ephemeral")
 
-      assert get(key) == {:ok, nil}
-      assert exists?(key) == {:ok, false}
+      assert get(expired_key) == {:ok, nil}
+      assert exists?(expired_key) == {:ok, false}
     end
 
     test "rejects a non-positive or non-integer ttl before any request", %{key: key} do
@@ -125,8 +138,7 @@ defmodule MegasPinakas.CacheTest do
     end
 
     test "an expired entry counts as a miss", %{key: key} do
-      assert {:ok, _} = put(key, "old", ttl: 1)
-      Process.sleep(1100)
+      assert {:ok, _} = put_expired(key, "old")
 
       assert {:ok, "new"} =
                Cache.get_or_put(Emulator.project(), Emulator.instance(), @table, key, fn ->
@@ -148,8 +160,7 @@ defmodule MegasPinakas.CacheTest do
                  {present, %{ok: true}}
                ])
 
-      assert {:ok, _} = put(expired, "soon gone", ttl: 1)
-      Process.sleep(1100)
+      assert {:ok, _} = put_expired(expired, "soon gone")
 
       assert {:ok, results} =
                Cache.get_many(Emulator.project(), Emulator.instance(), @table, [
@@ -164,19 +175,31 @@ defmodule MegasPinakas.CacheTest do
     test "put_many applies :ttl to every entry", %{key: key} do
       a = key <> ":a"
       b = key <> ":b"
+      before = System.system_time(:second)
 
       assert {:ok, _} =
                Cache.put_many(Emulator.project(), Emulator.instance(), @table, [{a, 1}, {b, 2}],
-                 ttl: 2
+                 ttl: 300
                )
+
+      after_ts = System.system_time(:second)
 
       assert {:ok, %{^a => 1, ^b => 2}} =
                Cache.get_many(Emulator.project(), Emulator.instance(), @table, [a, b])
 
-      Process.sleep(2100)
+      for k <- [a, b] do
+        assert {:ok, %{exp: exp}} =
+                 Types.read_term(
+                   Emulator.project(),
+                   Emulator.instance(),
+                   @table,
+                   k,
+                   "cache",
+                   "value"
+                 )
 
-      assert {:ok, %{^a => nil, ^b => nil}} =
-               Cache.get_many(Emulator.project(), Emulator.instance(), @table, [a, b])
+        assert exp >= before + 300 and exp <= after_ts + 300
+      end
     end
   end
 
@@ -202,7 +225,7 @@ defmodule MegasPinakas.CacheTest do
     end
   end
 
-  describe "errors" do
+  describe "errors and hardening" do
     test "a request failure surfaces from get and exists? instead of reading as a miss",
          %{key: key} do
       assert {:error, _} =
@@ -210,6 +233,55 @@ defmodule MegasPinakas.CacheTest do
 
       assert {:error, _} =
                Cache.exists?(Emulator.project(), Emulator.instance(), "no_such_table", key)
+    end
+
+    test "corrupt, compressed ETF, struct, and extra-key cache cells return errors", %{key: key} do
+      compressed =
+        :erlang.term_to_binary(%{v: String.duplicate("x", 1_000), exp: nil}, [:compressed])
+
+      assert <<131, 80, _::binary>> = compressed
+
+      bad_cases = [
+        {"compressed", compressed, :unsafe_or_invalid_term},
+        {"extra_key", :erlang.term_to_binary(%{v: "ok", exp: nil, extra: 1}),
+         :invalid_cache_entry},
+        {"struct", :erlang.term_to_binary(%{__struct__: FakeStruct, v: "ok", exp: nil}),
+         :invalid_cache_entry},
+        {"bad_exp", :erlang.term_to_binary(%{v: "ok", exp: "not_int"}), :invalid_cache_entry}
+      ]
+
+      for {suffix, bytes, expected_error} <- bad_cases do
+        row_key = "#{key}:#{suffix}"
+
+        assert {:ok, _} =
+                 MegasPinakas.mutate_row(
+                   Emulator.project(),
+                   Emulator.instance(),
+                   @table,
+                   row_key,
+                   [
+                     MegasPinakas.set_cell("cache", "value", bytes)
+                   ]
+                 )
+
+        assert {:error, ^expected_error} = get(row_key)
+      end
+    end
+  end
+end
+
+defmodule MegasPinakas.CacheUnitTest do
+  use ExUnit.Case, async: true
+
+  alias MegasPinakas.Cache
+
+  describe "empty multi-key short-circuits" do
+    test "get_many/5 returns {:ok, %{}} without issuing an RPC" do
+      assert Cache.get_many("p", "i", "t", []) == {:ok, %{}}
+    end
+
+    test "delete_many/5 returns {:ok, []} without issuing an RPC" do
+      assert Cache.delete_many("p", "i", "t", []) == {:ok, []}
     end
   end
 end

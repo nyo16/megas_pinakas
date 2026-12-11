@@ -416,4 +416,124 @@ defmodule MegasPinakas.RowAssemblerTest do
       assert :counters.get(consumed, 1) == 2
     end
   end
+
+  describe "Phase 2 hardening regressions" do
+    test "preserves lexicographic column and family ordering for >32 columns" do
+      # 40 columns exceeds BEAM small-map threshold (32), exercising HAMT ordering.
+      quals = for i <- 1..40, do: "col_#{String.pad_leading(Integer.to_string(i), 2, "0")}"
+
+      chunks =
+        for family <- ["z_fam", "a_fam"],
+            qual <- Enum.reverse(quals) do
+          chunk(family_name: family, qualifier: qual, value: qual)
+        end
+
+      [first | rest] = chunks
+      first = %{first | row_key: "wide"}
+      {init, [last]} = Enum.split([first | rest], -1)
+      last = %{last | row_status: {:commit_row, true}}
+
+      assert {:ok, [row]} = RowAssembler.reduce_all([response(init ++ [last])])
+      assert Enum.map(row.families, & &1.name) == ["a_fam", "z_fam"]
+
+      for fam <- row.families do
+        assert Enum.map(fam.columns, & &1.qualifier) == quals
+      end
+    end
+
+    test "returns {:error, {:incomplete_read, :uncommitted_row}} when stream ends mid-row" do
+      stream = [
+        simple_row("r1", "cf", "col", "v1"),
+        response([chunk(row_key: "r2", family_name: "cf", qualifier: "col", value: "partial")])
+      ]
+
+      assert RowAssembler.reduce_all(stream) == {:error, {:incomplete_read, :uncommitted_row}}
+    end
+
+    test "rejects malformed commit_row without row_key or with open split value" do
+      no_key =
+        chunk(family_name: "cf", qualifier: "a", value: "v", row_status: {:commit_row, true})
+
+      assert RowAssembler.apply_chunk(no_key, RowAssembler.new()) ==
+               {:error, :malformed_commit_row}
+
+      partial_commit =
+        chunk(
+          row_key: "r1",
+          family_name: "cf",
+          qualifier: "a",
+          value: "half",
+          value_size: 10,
+          row_status: {:commit_row, true}
+        )
+
+      assert RowAssembler.apply_chunk(partial_commit, RowAssembler.new()) ==
+               {:error, :malformed_commit_row}
+
+      assert RowAssembler.reduce_all([response([partial_commit])]) ==
+               {:error, {:incomplete_read, :malformed_commit_row}}
+    end
+
+    test "resets qualifier to nil when family changes" do
+      {:cont, state} =
+        RowAssembler.apply_chunk(
+          chunk(row_key: "r1", family_name: "cf1", qualifier: "q1", value: "v1"),
+          RowAssembler.new()
+        )
+
+      assert state.family == "cf1"
+      assert state.qualifier == "q1"
+
+      {:cont, next_state} =
+        RowAssembler.apply_chunk(
+          chunk(family_name: "cf2", value: "v2"),
+          state
+        )
+
+      assert next_state.family == "cf2"
+      assert next_state.qualifier == nil
+    end
+
+    test "assembles many-fragment split values accurately via iodata" do
+      frags = for i <- 1..50, do: "frag-#{i}-"
+      {head, [tail]} = Enum.split(frags, -1)
+      [first | mid] = head
+
+      chunks =
+        [
+          chunk(
+            row_key: "big",
+            family_name: "cf",
+            qualifier: "blob",
+            value: first,
+            value_size: 999
+          )
+        ] ++
+          Enum.map(mid, &chunk(value: &1, value_size: 999)) ++
+          [chunk(value: tail, value_size: 0, row_status: {:commit_row, true})]
+
+      assert {:ok, [row]} = RowAssembler.reduce_all([response(chunks)])
+      assert MegasPinakas.get_cell(row, "cf", "blob") == Enum.join(frags)
+    end
+
+    test "reduce_all_with_cursor/1 captures last_scanned_row_key only when no rows are buffered" do
+      sparse_stream = [
+        {:ok, %ReadRowsResponse{chunks: [], last_scanned_row_key: "scanned#500"}},
+        {:error, %GRPC.RPCError{status: 4, message: "deadline"}}
+      ]
+
+      assert {:error, {:incomplete_read, {:deadline_exceeded, "deadline"}}, "scanned#500"} =
+               RowAssembler.reduce_all_with_cursor(sparse_stream)
+
+      # Once a committed row is buffered, cursor must not advance past it on failure.
+      buffered_stream = [
+        simple_row("r1", "cf", "c", "v"),
+        {:ok, %ReadRowsResponse{chunks: [], last_scanned_row_key: "r9"}},
+        {:error, %GRPC.RPCError{status: 14, message: "down"}}
+      ]
+
+      assert {:error, {:incomplete_read, {:unavailable, "down"}}, nil} =
+               RowAssembler.reduce_all_with_cursor(buffered_stream)
+    end
+  end
 end

@@ -327,4 +327,99 @@ defmodule MegasPinakas.ConfigTest do
       end)
     end
   end
+
+  describe "resource path segment validation" do
+    test "rejects empty, traversal, wildcard, slash, control-byte, and non-binary segments" do
+      for bad <- ["", ".", "..", "-", "a/b", "a\0b", "a\nb", "a\x7Fb", nil, 123, :atom] do
+        assert_raise ArgumentError, fn -> Config.project_path(bad) end
+        assert_raise ArgumentError, fn -> Config.instance_path("p", bad) end
+        assert_raise ArgumentError, fn -> Config.table_path("p", "i", bad) end
+        assert_raise ArgumentError, fn -> Config.cluster_path("p", "i", bad) end
+        assert_raise ArgumentError, fn -> Config.backup_path("p", "i", "c", bad) end
+        assert_raise ArgumentError, fn -> Config.app_profile_path("p", "i", bad) end
+        assert_raise ArgumentError, fn -> Config.location_path("p", bad) end
+      end
+    end
+  end
+
+  describe "split-brain precedence, TLS enforcement, and Admin TLS inheritance" do
+    test "BIGTABLE_EMULATOR_HOST takes precedence over production GrpcConnectionPool across both pools" do
+      ssl = GrpcConnectionPool.Config.default_production_ssl()
+
+      prod_pool = [
+        endpoint: [type: :production, host: "bigtable.googleapis.com", port: 443, ssl: ssl],
+        pool: [size: 9]
+      ]
+
+      with_emulator_env(nil, "emu-override:9001", fn ->
+        with_app_env(GrpcConnectionPool, prod_pool, fn ->
+          assert Config.emulator?()
+          data_cfg = Config.build_pool_config()
+          admin_cfg = Config.build_admin_pool_config()
+
+          assert data_cfg.endpoint.type == :local
+          assert admin_cfg.endpoint.type == :local
+          assert {"emu-override", 9001, _} = GrpcConnectionPool.Config.get_endpoint(data_cfg)
+          assert {"emu-override", 9001, _} = GrpcConnectionPool.Config.get_endpoint(admin_cfg)
+        end)
+      end)
+    end
+
+    test "production GrpcConnectionPool overrides :emulator app config consistently" do
+      ssl = GrpcConnectionPool.Config.default_production_ssl()
+
+      prod_pool = [
+        endpoint: [
+          type: :production,
+          host: "bigtable.googleapis.com",
+          port: 443,
+          ssl: ssl,
+          interceptors: [SomeInterceptor]
+        ],
+        pool: [size: 8],
+        connection: [keepalive: 45_000]
+      ]
+
+      with_emulator_env([host: "localhost", port: 8086], nil, fn ->
+        with_app_env(GrpcConnectionPool, prod_pool, fn ->
+          refute Config.emulator?()
+          data_cfg = Config.build_pool_config()
+          admin_cfg = Config.build_admin_pool_config()
+
+          assert data_cfg.endpoint.host == "bigtable.googleapis.com"
+          assert admin_cfg.endpoint.host == "bigtableadmin.googleapis.com"
+          assert admin_cfg.pool.name == MegasPinakas.AdminConnectionPool
+          assert admin_cfg.pool.size == 8
+          assert admin_cfg.endpoint.ssl == ssl
+          assert admin_cfg.endpoint.interceptors == [SomeInterceptor]
+          assert admin_cfg.connection.keepalive == 45_000
+        end)
+      end)
+    end
+
+    test "rejects non-local GrpcConnectionPool endpoints without valid TLS" do
+      bad_pools = [
+        [endpoint: [type: :production, host: "bigtable.googleapis.com", port: 443, ssl: []]],
+        [endpoint: [type: :custom, host: "bigtable.googleapis.com", port: 443]],
+        [endpoint: [type: :custom, host: "bigtable.googleapis.com", port: 443, ssl: []]],
+        [
+          endpoint: [
+            type: :production,
+            host: "bigtable.googleapis.com",
+            port: 443,
+            credentials: GRPC.Credential.new(ssl: [])
+          ]
+        ]
+      ]
+
+      with_emulator_env(nil, nil, fn ->
+        for pool <- bad_pools do
+          with_app_env(GrpcConnectionPool, pool, fn ->
+            assert_raise ArgumentError, ~r/TLS/, fn -> Config.build_pool_config() end
+            assert_raise ArgumentError, ~r/TLS/, fn -> Config.build_admin_pool_config() end
+          end)
+        end
+      end)
+    end
+  end
 end

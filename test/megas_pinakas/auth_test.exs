@@ -149,9 +149,12 @@ defmodule MegasPinakas.AuthTest do
       assert Process.whereis(Cache) == cache_pid
     end
 
-    test "a token source returning the wrong shape is rejected" do
+    test "a token source returning the wrong shape is rejected without leaking the value" do
       with_auth_env(@production ++ [token_source: fn -> {:ok, "Bearer x"} end], nil, fn ->
-        assert {:error, {:invalid_token_source_result, {:ok, "Bearer x"}}} = Auth.get_token()
+        assert {:error, {:invalid_token_source_result, {:ok, :binary}}} =
+                 result = Auth.get_token()
+
+        refute inspect(result) =~ "Bearer x"
       end)
     end
   end

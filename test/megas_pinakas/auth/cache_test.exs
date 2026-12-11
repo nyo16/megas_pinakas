@@ -6,40 +6,91 @@ defmodule MegasPinakas.Auth.CacheTest do
 
   # Counts how many times the underlying token source actually ran, which is the
   # property that matters: an uncached fetch cost 911.9 ms per RPC.
-  defp with_counting_source(fun, opts \\ []) do
-    ttl = Keyword.get(opts, :ttl, 3_600)
-    delay = Keyword.get(opts, :delay, 0)
-    result = Keyword.get(opts, :result, :ok)
+  @auth_env_keys [
+    :token_source,
+    :goth,
+    :emulator,
+    :allow_gcloud_auth_fallback,
+    GrpcConnectionPool
+  ]
 
-    counter = :counters.new(1, [:write_concurrency])
-    original = Application.get_env(:megas_pinakas, :token_source)
-
-    Application.put_env(:megas_pinakas, :token_source, fn ->
-      :counters.add(counter, 1, 1)
-      if delay > 0, do: Process.sleep(delay)
-
-      case result do
-        :ok ->
-          n = :counters.get(counter, 1)
-          {:ok, %{token: "Bearer token-#{n}", expires_at: System.os_time(:second) + ttl}}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    end)
-
-    Cache.invalidate()
+  defp with_clean_auth_env(fun) do
+    saved = for key <- @auth_env_keys, do: {key, Application.fetch_env(:megas_pinakas, key)}
+    env_host = System.get_env("BIGTABLE_EMULATOR_HOST")
 
     try do
-      fun.(counter)
+      fun.()
     after
-      if original do
-        Application.put_env(:megas_pinakas, :token_source, original)
+      for {key, original} <- saved do
+        case original do
+          {:ok, value} -> Application.put_env(:megas_pinakas, key, value)
+          :error -> Application.delete_env(:megas_pinakas, key)
+        end
+      end
+
+      if env_host do
+        System.put_env("BIGTABLE_EMULATOR_HOST", env_host)
       else
-        Application.delete_env(:megas_pinakas, :token_source)
+        System.delete_env("BIGTABLE_EMULATOR_HOST")
       end
 
       Cache.invalidate()
+    end
+  end
+
+  # Counts how many times the underlying token source actually ran, which is the
+  # property that matters: an uncached fetch cost 911.9 ms per RPC.
+  defp with_counting_source(fun, opts \\ []) do
+    ttl = Keyword.get(opts, :ttl, 3_600)
+    gate = Keyword.get(opts, :gate)
+    result = Keyword.get(opts, :result, :ok)
+    counter = :counters.new(1, [:write_concurrency])
+
+    with_clean_auth_env(fn ->
+      Application.put_env(:megas_pinakas, :token_source, fn ->
+        :counters.add(counter, 1, 1)
+        maybe_wait_gate(gate)
+        source_result(result, counter, ttl)
+      end)
+
+      Cache.invalidate()
+      fun.(counter)
+    end)
+  end
+
+  defp maybe_wait_gate(nil), do: :ok
+
+  defp maybe_wait_gate(gate) do
+    send(gate, {:source_entered, self()})
+
+    receive do
+      :release_source -> :ok
+    end
+  end
+
+  defp source_result(:ok, counter, ttl) do
+    n = :counters.get(counter, 1)
+    {:ok, %{token: "Bearer token-#{n}", expires_at: System.os_time(:second) + ttl}}
+  end
+
+  defp source_result({:error, reason}, _counter, _ttl), do: {:error, reason}
+
+  defp await_cache_queue(expected_len, attempts \\ 200) do
+    pid = Process.whereis(Cache)
+
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} when len >= expected_len ->
+        :ok
+
+      _ when attempts > 0 ->
+        :erlang.yield()
+        Process.sleep(1)
+        await_cache_queue(expected_len, attempts - 1)
+
+      other ->
+        flunk(
+          "timed out waiting for #{expected_len} queued callers on Cache, got #{inspect(other)}"
+        )
     end
   end
 
@@ -65,25 +116,28 @@ defmodule MegasPinakas.Auth.CacheTest do
       end)
     end
 
-    test "request_opts/0 reuses the cached token" do
-      emulator = Application.get_env(:megas_pinakas, :emulator)
-      env_host = System.get_env("BIGTABLE_EMULATOR_HOST")
-      Application.delete_env(:megas_pinakas, :emulator)
-      System.delete_env("BIGTABLE_EMULATOR_HOST")
+    test "request_opts/1 reuses the cached token and supports per-call :timeout" do
+      with_counting_source(fn counter ->
+        Application.delete_env(:megas_pinakas, :emulator)
+        Application.delete_env(:megas_pinakas, GrpcConnectionPool)
+        System.delete_env("BIGTABLE_EMULATOR_HOST")
 
-      try do
-        with_counting_source(fn counter ->
-          opts = Auth.request_opts()
-          assert %{"authorization" => "Bearer token-1"} = Keyword.fetch!(opts, :metadata)
-          assert fetch_count(counter) == 1
+        opts = Auth.request_opts()
+        assert %{"authorization" => "Bearer token-1"} = Keyword.fetch!(opts, :metadata)
+        assert fetch_count(counter) == 1
 
-          for _ <- 1..10, do: Auth.request_opts()
-          assert fetch_count(counter) == 1
-        end)
-      after
-        if emulator, do: Application.put_env(:megas_pinakas, :emulator, emulator)
-        if env_host, do: System.put_env("BIGTABLE_EMULATOR_HOST", env_host)
-      end
+        custom = Auth.request_opts(timeout: 2_500)
+        assert Keyword.fetch!(custom, :timeout) == 2_500
+
+        for _ <- 1..10, do: Auth.request_opts()
+        assert fetch_count(counter) == 1
+
+        for bad <- [0, -100, "5000"] do
+          assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+            Auth.request_opts(timeout: bad)
+          end
+        end
+      end)
     end
 
     test "invalidate/1 forces a refetch" do
@@ -137,13 +191,22 @@ defmodule MegasPinakas.Auth.CacheTest do
   describe "single-flight refresh" do
     test "N concurrent callers at expiry trigger one token fetch" do
       callers = 25
+      test_pid = self()
 
       with_counting_source(
         fn counter ->
-          results =
-            1..callers
-            |> Enum.map(fn _ -> Task.async(fn -> Cache.fetch_token() end) end)
-            |> Enum.map(&Task.await(&1, 5_000))
+          first = Task.async(fn -> Cache.fetch_token() end)
+          assert_receive {:source_entered, source_pid}, 1_000
+
+          others =
+            for _ <- 2..callers do
+              Task.async(fn -> Cache.fetch_token() end)
+            end
+
+          await_cache_queue(callers - 1)
+          send(source_pid, :release_source)
+
+          results = Enum.map([first | others], &Task.await(&1, 5_000))
 
           assert Enum.all?(results, &match?({:ok, "Bearer token-1"}, &1)),
                  "expected every caller to receive the same token, got #{inspect(Enum.uniq(results))}"
@@ -155,8 +218,7 @@ defmodule MegasPinakas.Auth.CacheTest do
           thundering herd of ~900 ms gcloud subprocess spawns.
           """
         end,
-        # Hold the refresh open long enough that all callers pile up behind it.
-        delay: 200
+        gate: test_pid
       )
     end
   end
@@ -192,18 +254,29 @@ defmodule MegasPinakas.Auth.CacheTest do
     end
 
     test "concurrent callers behind a failing refresh share one source call" do
+      callers = 25
+      test_pid = self()
+
       with_counting_source(
         fn counter ->
-          results =
-            1..25
-            |> Enum.map(fn _ -> Task.async(fn -> Cache.fetch_token() end) end)
-            |> Enum.map(&Task.await(&1, 5_000))
+          first = Task.async(fn -> Cache.fetch_token() end)
+          assert_receive {:source_entered, source_pid}, 1_000
+
+          others =
+            for _ <- 2..callers do
+              Task.async(fn -> Cache.fetch_token() end)
+            end
+
+          await_cache_queue(callers - 1)
+          send(source_pid, :release_source)
+
+          results = Enum.map([first | others], &Task.await(&1, 5_000))
 
           assert Enum.uniq(results) == [{:error, :boom}]
           assert fetch_count(counter) == 1
         end,
         result: {:error, :boom},
-        delay: 100
+        gate: test_pid
       )
     end
 
@@ -272,48 +345,182 @@ defmodule MegasPinakas.Auth.CacheTest do
         ttl: 30
       )
     end
+
+    test "redacts invalid token source results so raw Bearer tokens never leak" do
+      secret = "Bearer ya29.super-secret-value"
+
+      with_clean_auth_env(fn ->
+        Application.put_env(:megas_pinakas, :token_source, fn ->
+          {:ok, %{token: secret, expires_at: "not_an_integer"}}
+        end)
+
+        Cache.invalidate()
+
+        assert {:error, {:invalid_token_source_result, {:ok, {:map, [:expires_at, :token]}}}} =
+                 result = Cache.fetch_token()
+
+        refute inspect(result) =~ secret
+      end)
+    end
+
+    test "timeout on Cache GenServer returns :token_refresh_timeout without bypassing cache" do
+      with_counting_source(fn counter ->
+        timeout_server =
+          spawn(fn ->
+            receive do
+              {:"$gen_call", _from, :refresh} -> exit(:timeout)
+            end
+          end)
+
+        assert Cache.fetch_token(timeout_server) == {:error, :token_refresh_timeout}
+        assert fetch_count(counter) == 0
+      end)
+    end
+
+    test "noproc on Cache GenServer degrades to uncached fetch" do
+      with_counting_source(fn counter ->
+        assert {:ok, "Bearer token-1"} = Cache.fetch_token(:nonexistent_auth_cache_server)
+        assert fetch_count(counter) == 1
+      end)
+    end
   end
 
   describe "gcloud fallback gating" do
     test "is allowed outside production builds" do
-      original = Application.get_env(:megas_pinakas, :allow_gcloud_auth_fallback)
-      Application.delete_env(:megas_pinakas, :allow_gcloud_auth_fallback)
-
-      try do
-        # This suite runs under MIX_ENV=test.
+      with_clean_auth_env(fn ->
+        Application.delete_env(:megas_pinakas, :allow_gcloud_auth_fallback)
         assert Auth.gcloud_fallback_allowed?()
-      after
-        if original != nil do
-          Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, original)
-        end
-      end
+      end)
     end
 
     test "explicit config overrides the compile-time default" do
-      original = Application.get_env(:megas_pinakas, :allow_gcloud_auth_fallback)
-      Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
-
-      try do
+      with_clean_auth_env(fn ->
+        Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
         refute Auth.gcloud_fallback_allowed?()
-      after
-        if original == nil do
-          Application.delete_env(:megas_pinakas, :allow_gcloud_auth_fallback)
-        else
-          Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, original)
+      end)
+    end
+
+    test "raises ArgumentError on non-boolean :allow_gcloud_auth_fallback" do
+      with_clean_auth_env(fn ->
+        for bad <- ["true", 1, :yes, nil] do
+          Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, bad)
+
+          assert_raise ArgumentError, ~r/:allow_gcloud_auth_fallback must be a boolean/, fn ->
+            Auth.gcloud_fallback_allowed?()
+          end
         end
-      end
+      end)
     end
 
     test "fetch_fresh_token/0 reports the gate rather than shelling out" do
-      goth = Application.get_env(:megas_pinakas, :goth)
-      Application.delete_env(:megas_pinakas, :goth)
-      Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
+      with_clean_auth_env(fn ->
+        Application.delete_env(:megas_pinakas, :token_source)
+        Application.delete_env(:megas_pinakas, :goth)
+        Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
+
+        assert {:error, :gcloud_fallback_disabled} = Auth.fetch_fresh_token()
+      end)
+    end
+  end
+
+  describe "Goth token source" do
+    defmodule FakeGoth do
+      def fetch(:err), do: {:error, :invalid_grant}
+    end
+
+    test "returns :goth_not_available when the Goth module is not loaded" do
+      assert Auth.fetch_goth_token_from(MegasPinakas.NonExistentGothModule, MyApp.Goth) ==
+               {:error, :goth_not_available}
+    end
+
+    test "fails closed on Goth {:error, reason} without falling back to gcloud" do
+      with_clean_auth_env(fn ->
+        Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, true)
+
+        assert Auth.fetch_goth_token_from(FakeGoth, :err) ==
+                 {:error, {:goth_error, :invalid_grant}}
+      end)
+    end
+
+    test "succeeds with a real Goth server and catches :goth_exit on missing server" do
+      with_clean_auth_env(fn ->
+        Application.delete_env(:megas_pinakas, :token_source)
+        Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, true)
+
+        ok_name = :"goth_ok_#{System.unique_integer([:positive])}"
+
+        ok_http = fn _req ->
+          {:ok,
+           %{
+             status: 200,
+             headers: [],
+             body:
+               Jason.encode!(%{
+                 access_token: "goth-tok-123",
+                 expires_in: 3600,
+                 token_type: "Bearer"
+               })
+           }}
+        end
+
+        start_supervised!(
+          Supervisor.child_spec(
+            {Goth, name: ok_name, source: {:metadata, []}, http_client: ok_http, prefetch: :sync},
+            id: ok_name
+          )
+        )
+
+        Application.put_env(:megas_pinakas, :goth, ok_name)
+
+        assert {:ok, %{token: "Bearer goth-tok-123", expires_at: exp}} =
+                 Auth.fetch_fresh_token()
+
+        assert is_integer(exp) and exp > Cache.now()
+
+        Application.put_env(:megas_pinakas, :goth, :missing_goth_process)
+        assert {:error, {:goth_exit, _reason}} = Auth.fetch_fresh_token()
+      end)
+    end
+  end
+
+  describe "run_gcloud_port/3 subprocess handling" do
+    test "parses last non-empty stdout line and ignores stderr" do
+      sh = System.find_executable("sh")
+      script = "echo 'warning on stderr' >&2; printf 'noise\\n\\n  ya29.real_token  \\n\\n'"
+
+      assert {:ok, %{token: "Bearer ya29.real_token", expires_at: exp}} =
+               Auth.run_gcloud_port(sh, ["-c", script], 5_000)
+
+      assert is_integer(exp) and exp > Cache.now()
+    end
+
+    test "returns exit status and empty output errors" do
+      sh = System.find_executable("sh")
+
+      assert {:error, {:gcloud_error, {:exit_status, 7}}} =
+               Auth.run_gcloud_port(sh, ["-c", "exit 7"], 5_000)
+
+      assert {:error, {:gcloud_error, :empty_output}} =
+               Auth.run_gcloud_port(sh, ["-c", "printf '   \\n'"], 5_000)
+    end
+
+    test "times out and kills the OS child process" do
+      sh = System.find_executable("sh")
+
+      pid_file =
+        Path.join(System.tmp_dir!(), "mp_gcloud_test_#{System.unique_integer([:positive])}")
 
       try do
-        assert {:error, :gcloud_fallback_disabled} = Auth.fetch_fresh_token()
+        assert {:error, :gcloud_timeout} =
+                 Auth.run_gcloud_port(sh, ["-c", "echo $$ > #{pid_file}; exec sleep 30"], 50)
+
+        if File.exists?(pid_file) do
+          child_pid = pid_file |> File.read!() |> String.trim()
+          {_out, exit_code} = System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true)
+          assert exit_code != 0
+        end
       after
-        Application.delete_env(:megas_pinakas, :allow_gcloud_auth_fallback)
-        if goth, do: Application.put_env(:megas_pinakas, :goth, goth)
+        File.rm(pid_file)
       end
     end
   end

@@ -5,24 +5,24 @@ defmodule MegasPinakas.RowKeyTest do
 
   describe "split_suffix/1" do
     test "splits a key into its prefix and trailing segment" do
-      assert RowKey.split_suffix("mykey#1704067200") == {"mykey", "1704067200"}
+      assert RowKey.split_suffix("mykey#1704067200") == {:ok, {"mykey", "1704067200"}}
     end
 
     test "keeps interior separators in the prefix" do
       assert RowKey.split_suffix("api#v1#endpoint#1704067200") ==
-               {"api#v1#endpoint", "1704067200"}
+               {:ok, {"api#v1#endpoint", "1704067200"}}
     end
 
-    test "returns an empty prefix when the key has no separator" do
-      assert RowKey.split_suffix("1704067200") == {"", "1704067200"}
+    test "returns :error when the key has no separator" do
+      assert RowKey.split_suffix("1704067200") == :error
     end
 
     test "returns an empty suffix for a trailing separator" do
-      assert RowKey.split_suffix("mykey#") == {"mykey", ""}
+      assert RowKey.split_suffix("mykey#") == {:ok, {"mykey", ""}}
     end
 
-    test "handles an empty key" do
-      assert RowKey.split_suffix("") == {"", ""}
+    test "returns :error for an empty key" do
+      assert RowKey.split_suffix("") == :error
     end
   end
 end

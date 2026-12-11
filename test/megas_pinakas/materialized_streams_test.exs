@@ -170,7 +170,7 @@ defmodule MegasPinakas.MaterializedStreamsTest do
     end
 
     test "Cache.delete_many/5 returns per-key results" do
-      # Cache stores JSON, so values must be maps or lists.
+      # Cache stores terms in an Erlang-term envelope.
       {:ok, _} = Cache.put(Emulator.project(), Emulator.instance(), @table, "c#1", %{"v" => 1})
       {:ok, _} = Cache.put(Emulator.project(), Emulator.instance(), @table, "c#2", %{"v" => 2})
 

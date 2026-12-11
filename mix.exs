@@ -53,7 +53,7 @@ defmodule MegasPinakas.MixProject do
       licenses: ["Apache-2.0"],
       links: %{
         "GitHub" => @source_url,
-        "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
+        "Changelog" => "#{@source_url}/blob/master/CHANGELOG.md"
       },
       files: ~w(lib .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
     ]
@@ -72,7 +72,8 @@ defmodule MegasPinakas.MixProject do
         Core: [
           MegasPinakas,
           MegasPinakas.Client,
-          MegasPinakas.Response
+          MegasPinakas.Response,
+          MegasPinakas.RowAssembler
         ],
         "High-Level APIs": [
           MegasPinakas.Cache,
@@ -89,7 +90,19 @@ defmodule MegasPinakas.MixProject do
         ],
         Administration: [
           MegasPinakas.Admin,
-          MegasPinakas.InstanceAdmin
+          MegasPinakas.InstanceAdmin,
+          MegasPinakas.Longrunning
+        ],
+        "Configuration & Auth": [
+          MegasPinakas.Config,
+          MegasPinakas.Auth,
+          MegasPinakas.Auth.Cache,
+          MegasPinakas.Application
+        ],
+        Exceptions: [
+          MegasPinakas.Error,
+          MegasPinakas.AuthError,
+          MegasPinakas.StreamError
         ]
       ]
     ]
@@ -97,8 +110,11 @@ defmodule MegasPinakas.MixProject do
 
   defp deps do
     [
-      {:grpc_connection_pool, "~> 0.5.2"},
+      {:grpc_connection_pool, "~> 0.5.8"},
+      {:grpc, "~> 1.1"},
       {:googleapis_proto_ex, "~> 0.4"},
+      {:jason, "~> 1.4"},
+      {:telemetry, "~> 1.0"},
       {:goth, "~> 1.4", optional: true},
       {:benchee, "~> 1.3", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},

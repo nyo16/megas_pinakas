@@ -206,23 +206,32 @@ defmodule MegasPinakasTest do
   end
 
   describe "filter builders" do
-    test "column_filter/2 creates a filter for specific column" do
+    test "column_filter/2 creates an exact column range filter" do
       filter = MegasPinakas.column_filter("cf", "col")
 
-      assert %RowFilter{filter: {:chain, chain}} = filter
-      assert length(chain.filters) == 2
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %Google.Bigtable.V2.ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, "col"},
+                    end_qualifier: {:end_qualifier_closed, "col"}
+                  }}
+             } = filter
     end
 
-    test "column_filter/2 anchors the qualifier so it cannot substring-match" do
-      filter = MegasPinakas.column_filter("cf", "name")
+    test "column_filter/2 preserves literal characters without regex escaping" do
+      filter = MegasPinakas.column_filter("cf", "user.name with spaces")
 
-      assert qualifier_regex(filter) == "^name$"
-    end
-
-    test "column_filter/2 escapes regex metacharacters in the qualifier" do
-      filter = MegasPinakas.column_filter("cf", "user.name")
-
-      assert qualifier_regex(filter) == "^user\\.name$"
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %Google.Bigtable.V2.ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, "user.name with spaces"},
+                    end_qualifier: {:end_qualifier_closed, "user.name with spaces"}
+                  }}
+             } = filter
     end
 
     test "family_filter/1 creates a filter for column family" do
@@ -379,13 +388,6 @@ defmodule MegasPinakasTest do
   end
 
   # Helper to build test rows
-  # Digs the qualifier regex out of the chain that column_filter/2 builds.
-  defp qualifier_regex(%RowFilter{filter: {:chain, %RowFilter.Chain{filters: filters}}}) do
-    Enum.find_value(filters, fn
-      %RowFilter{filter: {:column_qualifier_regex_filter, regex}} -> regex
-      _ -> nil
-    end)
-  end
 
   defp build_test_row(key, families_data) do
     families = Enum.map(families_data, &build_test_family/1)

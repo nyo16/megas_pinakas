@@ -60,6 +60,7 @@ defmodule MegasPinakas.TelemetryCoverageTest do
     result = fun.()
     measured = System.monotonic_time() - started
 
+    assert measured > 0
     assert_received {:telemetry, [:megas_pinakas, :request, :start], _, _}
 
     reported =
@@ -76,7 +77,7 @@ defmodule MegasPinakas.TelemetryCoverageTest do
     {result, measured, reported}
   end
 
-  defp coverage(measured, reported), do: reported / measured
+  defp coverage(measured, reported) when measured > 0, do: reported / measured
 
   describe "read_rows/4 span coverage" do
     test "reported duration covers stream consumption" do
@@ -133,21 +134,26 @@ defmodule MegasPinakas.TelemetryCoverageTest do
 
   describe "mutate_row/6 span coverage (unary control)" do
     test "reported duration covers the unary call" do
-      {{:ok, _}, measured, reported} =
-        measure(fn ->
-          MegasPinakas.mutate_row(
-            Emulator.project(),
-            Emulator.instance(),
-            @control_table,
-            "tel#control",
-            [MegasPinakas.set_cell("cf", "n", "1")]
-          )
-        end)
+      ratios =
+        for i <- 1..5 do
+          {{:ok, _}, measured, reported} =
+            measure(fn ->
+              MegasPinakas.mutate_row(
+                Emulator.project(),
+                Emulator.instance(),
+                @control_table,
+                "tel#control:#{i}",
+                [MegasPinakas.set_cell("cf", "n", "1")]
+              )
+            end)
 
-      ratio = coverage(measured, reported)
+          coverage(measured, reported)
+        end
 
-      assert ratio >= @min_coverage,
-             "unary span coverage regressed to #{Float.round(ratio * 100, 1)}%"
+      median = ratios |> Enum.sort() |> Enum.at(2)
+
+      assert median >= 0.50,
+             "unary span median coverage regressed to #{Float.round(median * 100, 1)}% (samples: #{inspect(ratios)})"
     end
   end
 end

@@ -92,7 +92,7 @@ defmodule MegasPinakas.Response do
       iex> MegasPinakas.Response.status_to_atom(14)
       :unavailable
   """
-  @spec status_to_atom(non_neg_integer()) :: atom()
+  @spec status_to_atom(integer()) :: atom()
   def status_to_atom(code) when is_integer(code) do
     Map.get(@status_atoms, code, :unknown)
   end

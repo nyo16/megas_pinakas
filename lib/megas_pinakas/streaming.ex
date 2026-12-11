@@ -20,8 +20,10 @@ defmodule MegasPinakas.Streaming do
       MegasPinakas.Streaming.stream_rows(project, instance, "metrics",
         rows: MegasPinakas.row_set_from_ranges([MegasPinakas.row_range_prefix("cpu:")])
       )
-      |> Stream.map(fn row -> MegasPinakas.row_to_map(row) end)
-      |> Stream.filter(fn data -> data["cf"]["value"] > 0.9 end)
+      |> Stream.map(&MegasPinakas.row_to_map/1)
+      |> Stream.filter(fn data ->
+        match?({:ok, v} when v > 0.9, MegasPinakas.Types.decode(:float, data["cf"]["value"] || <<>>))
+      end)
       |> Enum.take(10)
 
       # Process in chunks
@@ -44,6 +46,7 @@ defmodule MegasPinakas.Streaming do
 
   require Logger
 
+  alias Google.Bigtable.V2.RowRange
   alias Google.Bigtable.V2.RowSet
   alias MegasPinakas
   alias MegasPinakas.Filter
@@ -162,7 +165,7 @@ defmodule MegasPinakas.Streaming do
       # Filter and map
       stream
       |> Stream.map(&MegasPinakas.row_to_map/1)
-      |> Stream.filter(fn data -> data["cf"]["active"] == true end)
+      |> Stream.filter(fn data -> data["cf"]["status"] == "active" end)
       |> Enum.to_list()
   """
   @spec stream_rows(String.t(), String.t(), String.t(), keyword()) :: Enumerable.t()
@@ -171,8 +174,9 @@ defmodule MegasPinakas.Streaming do
     max_retries = Keyword.get(opts, :max_retries, @default_max_retries)
     remaining = normalize_rows_limit(Keyword.get(opts, :rows_limit))
     # Undocumented seam for tests: lets the retry path be driven by a fake
-    # fetcher without a network. Same signature as `MegasPinakas.read_rows/4`.
-    read_fun = Keyword.get(opts, :read_fun, &MegasPinakas.read_rows/4)
+    # fetcher without a network. Same signature as `MegasPinakas.read_rows/4`
+    # (or returning `{:ok, rows, cursor}` / `{:error, reason, cursor}`).
+    read_fun = Keyword.get(opts, :read_fun, &MegasPinakas.read_rows_with_cursor/4)
 
     validate_positive_integer!(:batch_size, batch_size)
     validate_non_negative_integer!(:max_retries, max_retries)
@@ -182,13 +186,15 @@ defmodule MegasPinakas.Streaming do
       raise ArgumentError, ":read_fun must be a 4-arity function, got: #{inspect(read_fun)}"
     end
 
-    read_opts = Keyword.drop(opts, [:batch_size, :rows_limit, :max_retries, :read_fun])
+    read_opts =
+      Keyword.drop(opts, [:batch_size, :rows_limit, :max_rows, :max_retries, :read_fun])
 
     config = %{
       project: project,
       instance: instance,
       table: table,
-      opts: read_opts,
+      opts: Keyword.delete(read_opts, :rows),
+      row_set: Keyword.get(read_opts, :rows),
       batch_size: batch_size,
       remaining: remaining,
       max_retries: max_retries,
@@ -326,10 +332,10 @@ defmodule MegasPinakas.Streaming do
   Counts the rows matching the criteria.
 
   Every matching row still has to be read — BigTable has no server-side count —
-  but memory stays bounded by `:batch_size`. When no `:filter` is given, cell
-  values are stripped and each row is reduced to a single cell on the server, so
-  only row keys cross the wire. A caller-supplied `:filter` is used verbatim, and
-  the row count then reflects rows with at least one cell surviving it.
+  but memory stays bounded by `:batch_size`. Each row is reduced on the server
+  to at most one cell with its value stripped (`cells_per_row_limit_filter(1)`
+  followed by `strip_value_filter()`), chained after any caller-supplied
+  `:filter`, so only row keys cross the wire.
 
   ## Examples
 
@@ -339,32 +345,14 @@ defmodule MegasPinakas.Streaming do
   """
   @spec count_rows(String.t(), String.t(), String.t(), keyword()) :: non_neg_integer()
   def count_rows(project, instance, table, opts \\ []) do
-    # Only row keys need to cross the wire. An explicit `filter: nil` counts as
-    # "no filter given".
-    opts =
-      case Keyword.get(opts, :filter) do
-        nil ->
-          Keyword.put(
-            opts,
-            :filter,
-            Filter.chain_filters([
-              Filter.strip_value_filter(),
-              Filter.cells_per_row_limit_filter(1)
-            ])
-          )
-
-        _filter ->
-          opts
-      end
-
-    stream_rows(project, instance, table, opts)
+    stream_rows(project, instance, table, key_only_opts(opts))
     |> Enum.reduce(0, fn _row, acc -> acc + 1 end)
   end
 
   @doc """
   Checks if any rows exist matching the criteria.
 
-  Issues a single request for at most one row.
+  Issues a single request for at most one row, stripping cell values on the server.
 
   ## Examples
 
@@ -374,7 +362,22 @@ defmodule MegasPinakas.Streaming do
   """
   @spec rows_exist?(String.t(), String.t(), String.t(), keyword()) :: boolean()
   def rows_exist?(project, instance, table, opts \\ []) do
-    first_row(project, instance, table, opts) != :none
+    first_row(project, instance, table, key_only_opts(opts)) != :none
+  end
+
+  defp key_only_opts(opts) do
+    tail = [
+      Filter.cells_per_row_limit_filter(1),
+      Filter.strip_value_filter()
+    ]
+
+    filter =
+      case Keyword.get(opts, :filter) do
+        nil -> Filter.chain_filters(tail)
+        caller_filter -> Filter.chain_filters([caller_filter | tail])
+      end
+
+    Keyword.put(opts, :filter, filter)
   end
 
   @doc """
@@ -467,6 +470,7 @@ defmodule MegasPinakas.Streaming do
     Map.merge(config, %{
       buffer: [],
       last_key: nil,
+      keys_sorted: false,
       # The server has nothing more to send; drain the buffer and stop.
       exhausted: false,
       # The stream halted itself, as opposed to being abandoned by the consumer.
@@ -520,17 +524,19 @@ defmodule MegasPinakas.Streaming do
       :exhausted ->
         {:halt, %{state | done: true}}
 
-      {:ok, []} ->
+      {:ok, [], _next_state} ->
         {:halt, %{state | done: true}}
 
-      {:ok, [first | rest] = rows} ->
+      {:ok, [first | rest] = rows, next_state} ->
         # A batch shorter than the limit requested proves the row set has no more
         # rows, so the next demand halts instead of issuing an empty probe RPC.
-        state = %{
-          state
-          | batches: state.batches + 1,
-            exhausted: length(rows) < batch_limit(state)
-        }
+        short_batch? = length(rows) < batch_limit(next_state)
+        last_batch_key = rows |> List.last() |> MegasPinakas.row_key()
+
+        state =
+          next_state
+          |> Map.put(:batches, next_state.batches + 1)
+          |> persist_advanced_row_set(last_batch_key, short_batch?)
 
         {[first], emit_row(state, first, rest)}
 
@@ -546,6 +552,17 @@ defmodule MegasPinakas.Streaming do
     end
   end
 
+  defp persist_advanced_row_set(state, _last_batch_key, true) do
+    %{state | exhausted: true}
+  end
+
+  defp persist_advanced_row_set(state, last_batch_key, false) do
+    case advance_state_row_set(state, last_batch_key) do
+      {:ok, next_state} -> %{next_state | exhausted: false}
+      :exhausted -> %{state | exhausted: true}
+    end
+  end
+
   defp emit_row(state, row, rest) do
     %{
       state
@@ -556,33 +573,51 @@ defmodule MegasPinakas.Streaming do
     }
   end
 
-  # Re-issues the same batch on a transient failure. `last_key` is untouched
-  # between attempts, so the request is byte-identical and no row is skipped.
+  # Re-issues the batch on a transient failure. When BigTable reported a
+  # `last_scanned_row_key` before failing (and no rows were buffered in that
+  # RPC), advances the row set past it to prevent livelock on sparse scans.
   defp fetch_batch(state, attempt) do
-    case do_fetch_batch(state) do
-      {:error, reason} = error ->
+    case normalize_read_result(read_batch(state)) do
+      {:ok, rows, _cursor} ->
+        {:ok, rows, state}
+
+      {:error, reason, cursor} ->
         if retryable?(reason) and attempt < state.max_retries do
-          Logger.warning(
-            "BigTable stream batch failed, retrying (#{attempt + 1}/#{state.max_retries}): " <>
-              inspect(reason)
-          )
-
-          :telemetry.execute(
-            [:megas_pinakas, :stream, :retry],
-            %{attempt: attempt + 1},
-            Map.put(state.metadata, :reason, reason)
-          )
-
-          Process.sleep(backoff_ms(attempt))
-          fetch_batch(state, attempt + 1)
+          retry_batch(state, attempt, reason, cursor)
         else
-          error
+          {:error, reason}
         end
-
-      result ->
-        result
     end
   end
+
+  defp retry_batch(state, attempt, reason, cursor) do
+    Logger.warning(
+      "BigTable stream batch failed, retrying (#{attempt + 1}/#{state.max_retries}): " <>
+        inspect(reason)
+    )
+
+    :telemetry.execute(
+      [:megas_pinakas, :stream, :retry],
+      %{attempt: attempt + 1},
+      Map.put(state.metadata, :reason, reason)
+    )
+
+    Process.sleep(backoff_ms(attempt))
+
+    if is_binary(cursor) and cursor != "" do
+      case advance_state_row_set(state, cursor) do
+        {:ok, next_state} -> fetch_batch(next_state, attempt + 1)
+        :exhausted -> :exhausted
+      end
+    else
+      fetch_batch(state, attempt + 1)
+    end
+  end
+
+  defp normalize_read_result({:ok, rows, cursor}), do: {:ok, rows, cursor}
+  defp normalize_read_result({:ok, rows}), do: {:ok, rows, nil}
+  defp normalize_read_result({:error, reason, cursor}), do: {:error, reason, cursor}
+  defp normalize_read_result({:error, reason}), do: {:error, reason, nil}
 
   # `read_rows/4` reports an RPC failure as `{status, message}` and a failure
   # partway through the response stream as `{:incomplete_read, {status, message}}`.
@@ -591,24 +626,22 @@ defmodule MegasPinakas.Streaming do
   defp retryable?(_reason), do: false
 
   defp backoff_ms(attempt) do
-    min(@backoff_base_ms * Integer.pow(2, attempt), @backoff_cap_ms)
+    base = min(@backoff_base_ms * Integer.pow(2, min(attempt, 10)), @backoff_cap_ms)
+    half = div(base, 2)
+    half + :rand.uniform(max(base - half, 1))
   end
 
-  # The first request uses the caller's row set verbatim.
-  defp do_fetch_batch(%{last_key: nil, opts: opts} = state) do
-    read_batch(state, opts)
+  defp read_batch(%{project: project, instance: instance, table: table} = state) do
+    opts =
+      state.opts
+      |> put_row_set(state.row_set)
+      |> Keyword.put(:rows_limit, batch_limit(state))
+
+    state.read_fun.(project, instance, table, opts)
   end
 
-  defp do_fetch_batch(%{last_key: last_key, opts: opts} = state) do
-    case advance_row_set(Keyword.get(opts, :rows), last_key) do
-      {:ok, row_set} -> read_batch(state, Keyword.put(opts, :rows, row_set))
-      :exhausted -> :exhausted
-    end
-  end
-
-  defp read_batch(%{project: project, instance: instance, table: table} = state, opts) do
-    state.read_fun.(project, instance, table, Keyword.put(opts, :rows_limit, batch_limit(state)))
-  end
+  defp put_row_set(opts, nil), do: opts
+  defp put_row_set(opts, row_set), do: Keyword.put(opts, :rows, row_set)
 
   # Never request more than the caller's outstanding :rows_limit, so the last
   # batch of a limited stream does not fetch rows that will be thrown away.
@@ -624,37 +657,49 @@ defmodule MegasPinakas.Streaming do
   # Pagination cursor
   # ============================================================================
 
-  # Advances a row set so the next request begins strictly after `last_key`.
-  #
-  # Returns `:exhausted` when no forward progress is possible, i.e. the previous
-  # request already covered everything the row set can match. This distinction is
-  # the whole point: the previous implementation fell through to "keep existing
-  # row set" for any shape it did not recognise, which re-sent a byte-identical
-  # request forever. A `row_keys`-only row set hit that path, so
-  # `stream_rows(..., rows: row_set(["k1", "k2", "k3"]))` yielded those three rows
-  # in an endless cycle and `count_rows/4` never returned.
+  # Advances the persisted row set strictly past `cursor`, returning
+  # `{:ok, next_state}` or `:exhausted`.
+  defp advance_state_row_set(%{row_set: row_set, keys_sorted: keys_sorted} = state, cursor) do
+    case advance_row_set(row_set, cursor, keys_sorted) do
+      {:ok, next_row_set, next_keys_sorted} ->
+        {:ok, %{state | row_set: next_row_set, keys_sorted: next_keys_sorted}}
 
-  # No row set means "all rows", so the cursor is an open-ended range.
-  defp advance_row_set(nil, last_key) do
-    {:ok, MegasPinakas.row_set_from_ranges([MegasPinakas.row_range_from(last_key <> <<0>>)])}
+      :exhausted ->
+        :exhausted
+    end
+  end
+
+  # No row set means "all rows", so the cursor is an open-ended range starting
+  # strictly after `last_key` (avoiding `last_key <> <<0>>`, which overflows the
+  # 4096-byte row key limit).
+  defp advance_row_set(nil, last_key, _keys_sorted) do
+    range = %RowRange{start_key: {:start_key_open, last_key}, end_key: nil}
+    {:ok, MegasPinakas.row_set_from_ranges([range]), true}
   end
 
   # A RowSet with neither keys nor ranges also means "all rows".
-  defp advance_row_set(%RowSet{row_keys: [], row_ranges: []}, last_key) do
-    advance_row_set(nil, last_key)
+  defp advance_row_set(%RowSet{row_keys: [], row_ranges: []}, last_key, keys_sorted) do
+    advance_row_set(nil, last_key, keys_sorted)
   end
 
-  defp advance_row_set(%RowSet{row_keys: keys, row_ranges: ranges}, last_key) do
-    # Discrete keys have no cursor of their own; drop the ones already returned.
-    # BigTable serves a row set in sorted key order, so anything at or below
-    # `last_key` has been delivered.
-    remaining_keys = Enum.filter(keys, &(&1 > last_key))
+  defp advance_row_set(%RowSet{row_keys: keys, row_ranges: ranges}, last_key, keys_sorted) do
+    # Sort keys once on first advance so subsequent batches drop consumed keys
+    # from the head in O(batch_size) instead of O(K^2/B) full scans.
+    remaining_keys =
+      if keys_sorted do
+        Enum.drop_while(keys, &(&1 <= last_key))
+      else
+        keys
+        |> Enum.filter(&(&1 > last_key))
+        |> Enum.sort()
+      end
+
     remaining_ranges = advance_ranges(ranges, last_key)
 
     if remaining_keys == [] and remaining_ranges == [] do
       :exhausted
     else
-      {:ok, %RowSet{row_keys: remaining_keys, row_ranges: remaining_ranges}}
+      {:ok, %RowSet{row_keys: remaining_keys, row_ranges: remaining_ranges}, true}
     end
   end
 
@@ -665,6 +710,9 @@ defmodule MegasPinakas.Streaming do
     |> Enum.map(&advance_range(&1, last_key))
   end
 
+  # Empty end_key means unbounded in the BigTable proto, never "ends at <<>>".
+  defp range_consumed?(%{end_key: {:end_key_open, ""}}, _last_key), do: false
+  defp range_consumed?(%{end_key: {:end_key_closed, ""}}, _last_key), do: false
   defp range_consumed?(%{end_key: {:end_key_open, end_key}}, last_key), do: end_key <= last_key
   defp range_consumed?(%{end_key: {:end_key_closed, end_key}}, last_key), do: end_key <= last_key
   defp range_consumed?(_range, _last_key), do: false

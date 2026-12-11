@@ -161,11 +161,21 @@ defmodule MegasPinakas.Batch do
   @spec write(t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, [%Google.Bigtable.V2.MutateRowsResponse.Entry{}]} | {:error, term()}
   def write(%__MODULE__{} = batch, project, instance, table, opts \\ []) do
-    batch
-    |> to_entries()
-    |> chunk_entries(@max_mutations_per_request)
+    write_fun = Keyword.get(opts, :write_fun, &MegasPinakas.mutate_rows/5)
+    chunk_limit = Keyword.get(opts, :chunk_limit, @max_mutations_per_request)
+    mutate_opts = Keyword.drop(opts, [:write_fun, :chunk_limit])
+
+    unless is_integer(chunk_limit) and chunk_limit > 0 do
+      raise ArgumentError, ":chunk_limit must be a positive integer, got: #{inspect(chunk_limit)}"
+    end
+
+    entries = to_entries(batch)
+    validate_entries!(entries, chunk_limit)
+
+    entries
+    |> chunk_entries(chunk_limit)
     |> Enum.reduce_while({:ok, [], 0}, fn chunk, {:ok, acc, offset} ->
-      case MegasPinakas.mutate_rows(project, instance, table, chunk, opts) do
+      case write_fun.(project, instance, table, chunk, mutate_opts) do
         {:ok, results} ->
           rebased = Enum.map(results, &%{&1 | index: &1.index + offset})
           {:cont, {:ok, [rebased | acc], offset + length(chunk)}}
@@ -178,6 +188,27 @@ defmodule MegasPinakas.Batch do
       {:ok, chunks, _offset} -> {:ok, chunks |> Enum.reverse() |> Enum.concat()}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp validate_entries!(entries, limit) do
+    Enum.each(entries, fn %{row_key: row_key, mutations: mutations} ->
+      count = length(mutations)
+
+      cond do
+        count == 0 ->
+          raise ArgumentError,
+                "batch entry for row #{inspect(row_key)} has 0 mutations; " <>
+                  "every entry must have between 1 and #{limit} mutations"
+
+        count > limit ->
+          raise ArgumentError,
+                "batch entry for row #{inspect(row_key)} has #{count} mutations, " <>
+                  "exceeding the #{limit}-mutation per-request limit"
+
+        true ->
+          :ok
+      end
+    end)
   end
 
   @doc false
@@ -212,7 +243,7 @@ defmodule MegasPinakas.Batch do
   # ============================================================================
 
   @doc """
-  Returns the entries list for manual use with `MegasPinakas.mutate_rows/4`.
+  Returns the entries list for manual use with `MegasPinakas.mutate_rows/5`.
 
   Entries are returned in insertion order.
 

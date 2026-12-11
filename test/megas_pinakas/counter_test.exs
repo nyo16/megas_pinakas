@@ -109,6 +109,12 @@ defmodule MegasPinakas.CounterTest do
     end
   end
 
+  describe "increment_many/6 empty short-circuit" do
+    test "returns {:ok, %{}} without issuing an RPC" do
+      assert Counter.increment_many("p", "i", "t", "r", []) == {:ok, %{}}
+    end
+  end
+
   defp counter_response(family, qualifier, value) do
     %ReadModifyWriteRowResponse{
       row: %BigtableRow{
@@ -295,6 +301,45 @@ defmodule MegasPinakas.CounterEmulatorTest do
 
       assert increment_if_exists(row, 1) == {:ok, :not_applied}
       assert get(row) == {:ok, nil}
+    end
+
+    test "returns {:error, :integer_overflow} instead of raising on int64 overflow", %{row: row} do
+      assert {:ok, _} =
+               Counter.set(
+                 Emulator.project(),
+                 Emulator.instance(),
+                 @table,
+                 row,
+                 @family,
+                 @qualifier,
+                 9_223_372_036_854_775_807
+               )
+
+      assert increment_if_exists(row, 1) == {:error, :integer_overflow}
+    end
+
+    test "Counter.get/7 caller filter runs after latest-cell limit and cannot reveal stale versions",
+         %{row: row} do
+      assert {:ok, 1} = increment(row, 1)
+      assert {:ok, 2} = increment(row, 1)
+
+      stale_value = MegasPinakas.Types.encode(:integer, 1)
+
+      filter =
+        MegasPinakas.Filter.value_range_filter(
+          start_value_closed: stale_value,
+          end_value_closed: stale_value
+        )
+
+      assert Counter.get(
+               Emulator.project(),
+               Emulator.instance(),
+               @table,
+               row,
+               @family,
+               @qualifier,
+               filter: filter
+             ) == {:ok, nil}
     end
   end
 end

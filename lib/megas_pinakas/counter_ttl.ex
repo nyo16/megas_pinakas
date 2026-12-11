@@ -190,18 +190,13 @@ defmodule MegasPinakas.CounterTTL do
 
     read_opts =
       opts
-      |> Keyword.take([:app_profile_id])
+      |> Keyword.take([:app_profile_id, :timeout])
       |> Keyword.put(:rows, MegasPinakas.row_set(row_keys))
       |> Keyword.put(:filter, filter)
 
     case MegasPinakas.read_rows(project, instance, table, read_opts) do
       {:ok, rows} ->
-        total =
-          Enum.reduce(rows, 0, fn row, acc ->
-            acc + sum_counter_from_row(row, family, qualifier)
-          end)
-
-        {:ok, total}
+        sum_window_rows(rows, family, qualifier)
 
       {:error, reason} ->
         {:error, reason}
@@ -303,6 +298,12 @@ defmodule MegasPinakas.CounterTTL do
           {:ok, integer()} | {:error, :rate_limited, DateTime.t()} | {:error, term()}
   def increment_with_limit(project, instance, table, key, limit, opts \\ [])
       when is_integer(limit) do
+    amount = Keyword.get(opts, :amount, 1)
+
+    unless is_integer(amount) and amount > 0 do
+      raise ArgumentError, ":amount must be a positive integer, got: #{inspect(amount)}"
+    end
+
     family = Keyword.get(opts, :family, @default_family)
     qualifier = Keyword.get(opts, :qualifier, @default_qualifier)
     {row_key, reset_at} = current_bucket(key, Keyword.get(opts, :bucket, :minute))
@@ -311,7 +312,10 @@ defmodule MegasPinakas.CounterTTL do
       {:error, :rate_limited, reset_at}
     else
       case Counter.get(project, instance, table, row_key, family, qualifier, opts) do
-        {:ok, count} when is_nil(count) or count < limit ->
+        {:ok, nil} when amount <= limit ->
+          increment_row(project, instance, table, row_key, family, qualifier, opts)
+
+        {:ok, count} when is_integer(count) and count + amount <= limit ->
           increment_row(project, instance, table, row_key, family, qualifier, opts)
 
         {:ok, _count} ->
@@ -350,15 +354,12 @@ defmodule MegasPinakas.CounterTTL do
         MegasPinakas.CounterTTL.parse_row_key("user#123#1704067200")
   """
   @spec parse_row_key(String.t()) :: {:ok, map()} | {:error, :invalid_format}
-  def parse_row_key(row_key) do
-    {key, timestamp_str} = RowKey.split_suffix(row_key)
-
-    case Integer.parse(timestamp_str) do
-      {timestamp, ""} ->
-        {:ok, %{key: key, bucket_timestamp: timestamp}}
-
-      _ ->
-        {:error, :invalid_format}
+  def parse_row_key(row_key) when is_binary(row_key) do
+    with {:ok, {key, timestamp_str}} <- RowKey.split_suffix(row_key),
+         {timestamp, ""} <- Integer.parse(timestamp_str) do
+      {:ok, %{key: key, bucket_timestamp: timestamp}}
+    else
+      _ -> {:error, :invalid_format}
     end
   end
 
@@ -376,7 +377,8 @@ defmodule MegasPinakas.CounterTTL do
   # Private Helpers
   # ============================================================================
 
-  defp bucket_start(ts, bucket_seconds), do: div(ts, bucket_seconds) * bucket_seconds
+  defp bucket_start(ts, bucket_seconds),
+    do: Integer.floor_div(ts, bucket_seconds) * bucket_seconds
 
   # Resolves "now" exactly once so the row key and the reset time describe the
   # same bucket, even if the wall clock crosses a boundary mid-call.
@@ -396,16 +398,19 @@ defmodule MegasPinakas.CounterTTL do
     end
   end
 
+  defp sum_window_rows(rows, family, qualifier) do
+    Enum.reduce_while(rows, {:ok, 0}, fn row, {:ok, acc} ->
+      case sum_counter_from_row(row, family, qualifier) do
+        {:ok, value} -> {:cont, {:ok, acc + value}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
   defp sum_counter_from_row(row, family, qualifier) do
     case MegasPinakas.get_cell(row, family, qualifier) do
-      nil ->
-        0
-
-      value ->
-        case Types.decode(:integer, value) do
-          {:ok, v} -> v
-          {:error, _} -> 0
-        end
+      nil -> {:ok, 0}
+      value -> Types.decode(:integer, value)
     end
   end
 end

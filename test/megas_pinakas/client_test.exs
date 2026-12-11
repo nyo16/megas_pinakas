@@ -39,7 +39,13 @@ defmodule MegasPinakas.ClientTest do
       :telemetry.attach_many(
         handler_id,
         [[:megas_pinakas, :request, :stop], [:megas_pinakas, :request, :exception]],
-        fn [_, _, event], _measurements, metadata, _ -> send(test_pid, {event, metadata}) end,
+        fn
+          [_, _, event], _measurements, %{pool: :nonexistent_pool} = metadata, _ ->
+            send(test_pid, {event, metadata})
+
+          _, _, _, _ ->
+            :ok
+        end,
         nil
       )
 

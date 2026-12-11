@@ -7,7 +7,18 @@ defmodule MegasPinakas.InstanceAdminTest do
     AutoscalingTargets,
     Cluster,
     CreateAppProfileRequest,
+    CreateClusterRequest,
+    CreateInstanceRequest,
+    DeleteAppProfileRequest,
+    DeleteClusterRequest,
+    DeleteInstanceRequest,
+    GetAppProfileRequest,
+    GetClusterRequest,
+    Instance,
+    ListAppProfilesRequest,
+    ListClustersRequest,
     PartialUpdateClusterRequest,
+    PartialUpdateInstanceRequest,
     UpdateAppProfileRequest
   }
 
@@ -313,14 +324,151 @@ defmodule MegasPinakas.InstanceAdminTest do
     end
   end
 
-  describe "against the emulator" do
-    @describetag :emulator
+  describe "instance, cluster, and app profile CRUD request builders" do
+    test "create_instance_request/4 validates clusters_config and builds request" do
+      request =
+        InstanceAdmin.create_instance_request(
+          @project,
+          @instance,
+          %{
+            "c1" => %{location: "us-central1-b", serve_nodes: 2, storage_type: :HDD},
+            "c2" => %{"location" => "us-east1-b"}
+          },
+          display_name: "My Inst",
+          type: :DEVELOPMENT,
+          labels: %{"env" => "test"}
+        )
 
-    setup do
-      Emulator.await_pool!()
-      :ok
+      assert %CreateInstanceRequest{
+               parent: parent,
+               instance_id: @instance,
+               instance: %Instance{
+                 display_name: "My Inst",
+                 type: :DEVELOPMENT,
+                 labels: %{"env" => "test"}
+               },
+               clusters: %{
+                 "c1" => %Cluster{serve_nodes: 2, default_storage_type: :HDD},
+                 "c2" => %Cluster{serve_nodes: 3, default_storage_type: :SSD}
+               }
+             } = request
+
+      assert parent == Config.project_path(@project)
+      assert request.clusters["c1"].location == Config.location_path(@project, "us-central1-b")
+
+      assert_raise ArgumentError, ~r/non-empty map/, fn ->
+        InstanceAdmin.create_instance_request(@project, @instance, %{})
+      end
+
+      assert_raise ArgumentError, ~r/non-empty map/, fn ->
+        InstanceAdmin.create_instance_request(@project, @instance, :not_a_map)
+      end
+
+      assert_raise ArgumentError, ~r/requires a non-empty binary :location/, fn ->
+        InstanceAdmin.create_instance_request(@project, @instance, %{"c1" => %{serve_nodes: 3}})
+      end
     end
 
+    test "partial_update_instance_request/3 builds mask and rejects empty opts" do
+      request =
+        InstanceAdmin.partial_update_instance_request(@project, @instance,
+          display_name: "Renamed",
+          labels: %{"a" => "b"}
+        )
+
+      assert %PartialUpdateInstanceRequest{
+               instance: %Instance{display_name: "Renamed", labels: %{"a" => "b"}},
+               update_mask: %Google.Protobuf.FieldMask{paths: paths}
+             } = request
+
+      assert Enum.sort(paths) == ["display_name", "labels"]
+
+      assert_raise ArgumentError, ~r/needs at least one of/, fn ->
+        InstanceAdmin.partial_update_instance_request(@project, @instance, [])
+      end
+    end
+
+    test "delete_instance, cluster CRUD, and app profile CRUD builders" do
+      assert %DeleteInstanceRequest{name: name} =
+               InstanceAdmin.delete_instance_request(@project, @instance)
+
+      assert name == Config.instance_path(@project, @instance)
+
+      assert %CreateClusterRequest{
+               cluster_id: @cluster,
+               cluster: %Cluster{serve_nodes: 4, default_storage_type: :HDD}
+             } =
+               InstanceAdmin.create_cluster_request(@project, @instance, @cluster, "us-west1-a",
+                 serve_nodes: 4,
+                 storage_type: :HDD
+               )
+
+      assert %GetClusterRequest{name: c_name} =
+               InstanceAdmin.get_cluster_request(@project, @instance, @cluster)
+
+      assert c_name == Config.cluster_path(@project, @instance, @cluster)
+
+      assert %ListClustersRequest{page_token: "p2"} =
+               InstanceAdmin.list_clusters_request(@project, @instance, page_token: "p2")
+
+      assert %Cluster{name: ^c_name, serve_nodes: 5} =
+               InstanceAdmin.update_cluster_request(@project, @instance, @cluster, serve_nodes: 5)
+
+      assert %DeleteClusterRequest{name: ^c_name} =
+               InstanceAdmin.delete_cluster_request(@project, @instance, @cluster)
+
+      assert %GetAppProfileRequest{name: p_name} =
+               InstanceAdmin.get_app_profile_request(@project, @instance, @profile)
+
+      assert p_name == Config.app_profile_path(@project, @instance, @profile)
+
+      assert %ListAppProfilesRequest{page_size: 20, page_token: "t"} =
+               InstanceAdmin.list_app_profiles_request(@project, @instance,
+                 page_size: 20,
+                 page_token: "t"
+               )
+
+      assert %DeleteAppProfileRequest{name: ^p_name, ignore_warnings: true} =
+               InstanceAdmin.delete_app_profile_request(@project, @instance, @profile,
+                 ignore_warnings: true
+               )
+    end
+
+    test "autoscaling rejects false or 0 storage_utilization_gib_per_node" do
+      for bad <- [false, 0, -10] do
+        assert_raise ArgumentError, ~r/storage_utilization_gib_per_node/, fn ->
+          InstanceAdmin.partial_update_cluster_request(@project, @instance, @cluster,
+            autoscaling: %{
+              min_serve_nodes: 1,
+              max_serve_nodes: 3,
+              cpu_utilization_percent: 50,
+              storage_utilization_gib_per_node: bad
+            }
+          )
+        end
+      end
+    end
+  end
+end
+
+defmodule MegasPinakas.InstanceAdminEmulatorTest do
+  use ExUnit.Case, async: false
+
+  alias MegasPinakas.InstanceAdmin
+  alias MegasPinakas.Test.Emulator
+
+  @moduletag :emulator
+
+  @project Emulator.project()
+  @instance Emulator.instance()
+  @profile "admin_profile"
+
+  setup do
+    Emulator.await_pool!()
+    :ok
+  end
+
+  describe "against the emulator" do
     # The emulator does not implement the instance admin service. The calls
     # below are the ones confirmed to fail cleanly there; each must still travel
     # the admin pool and come back as an :unimplemented status, proving the

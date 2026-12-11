@@ -275,7 +275,7 @@ defmodule MegasPinakas.Row do
   end
 
   @doc """
-  Converts the row to a batch entry format for use with `MegasPinakas.mutate_rows/4`.
+  Converts the row to a batch entry format for use with `MegasPinakas.mutate_rows/5`.
 
   Returns a map with `:row_key` and `:mutations` keys.
 

@@ -255,4 +255,101 @@ defmodule MegasPinakas.BatchTest do
       assert List.flatten(chunks) == entries
     end
   end
+
+  describe "write/5 chunking, rebasing, halt-on-error, and pre-validation" do
+    test "returns {:ok, []} for an empty batch without calling write_fun" do
+      never = fn _, _, _, _, _ -> flunk("write_fun should not be called") end
+
+      assert Batch.write(Batch.new(), "p", "i", "t", write_fun: never) == {:ok, []}
+    end
+
+    test "splits across chunks, preserves order, and rebases result indexes" do
+      test_pid = self()
+
+      write_fun = fn _p, _i, _t, chunk, _opts ->
+        send(test_pid, {:chunk, Enum.map(chunk, & &1.row_key)})
+
+        entries =
+          chunk
+          |> Enum.with_index()
+          |> Enum.map(fn {_e, idx} ->
+            %Google.Bigtable.V2.MutateRowsResponse.Entry{
+              index: idx,
+              status: %Google.Rpc.Status{code: 0}
+            }
+          end)
+
+        {:ok, entries}
+      end
+
+      batch =
+        Enum.reduce(1..5, Batch.new(), fn i, b ->
+          Batch.add(b, "k#{i}", [
+            MegasPinakas.set_cell("cf", "a", "1"),
+            MegasPinakas.set_cell("cf", "b", "2")
+          ])
+        end)
+
+      assert {:ok, results} =
+               Batch.write(batch, "p", "i", "t", write_fun: write_fun, chunk_limit: 4)
+
+      assert Enum.map(results, & &1.index) == [0, 1, 2, 3, 4]
+      assert_received {:chunk, ["k1", "k2"]}
+      assert_received {:chunk, ["k3", "k4"]}
+      assert_received {:chunk, ["k5"]}
+    end
+
+    test "halts on first chunk error and does not send later chunks" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      write_fun = fn _p, _i, _t, chunk, _opts ->
+        n = Agent.get_and_update(calls, &{&1, &1 + 1})
+
+        case n do
+          0 ->
+            {:ok,
+             Enum.with_index(chunk)
+             |> Enum.map(fn {_, idx} ->
+               %Google.Bigtable.V2.MutateRowsResponse.Entry{index: idx}
+             end)}
+
+          1 ->
+            {:error, {:unavailable, "chunk 2 failed"}}
+        end
+      end
+
+      batch =
+        Enum.reduce(1..3, Batch.new(), fn i, b ->
+          Batch.add(b, "k#{i}", [MegasPinakas.set_cell("cf", "a", "1")])
+        end)
+
+      assert Batch.write(batch, "p", "i", "t", write_fun: write_fun, chunk_limit: 1) ==
+               {:error, {:unavailable, "chunk 2 failed"}}
+
+      assert Agent.get(calls, & &1) == 2
+    end
+
+    test "rejects 0-mutation and oversized entries before issuing the first chunk" do
+      never = fn _, _, _, _, _ -> flunk("write_fun must not run when validation fails") end
+      m = MegasPinakas.set_cell("cf", "c", "v")
+
+      empty_entry_batch =
+        Batch.new()
+        |> Batch.add("ok", [m])
+        |> Batch.add("empty", [])
+
+      assert_raise ArgumentError, ~r/has 0 mutations/, fn ->
+        Batch.write(empty_entry_batch, "p", "i", "t", write_fun: never, chunk_limit: 2)
+      end
+
+      oversized_batch =
+        Batch.new()
+        |> Batch.add("ok", [m])
+        |> Batch.add("huge", [m, m, m])
+
+      assert_raise ArgumentError, ~r/exceeding the 2-mutation/, fn ->
+        Batch.write(oversized_batch, "p", "i", "t", write_fun: never, chunk_limit: 2)
+      end
+    end
+  end
 end

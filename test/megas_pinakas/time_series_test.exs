@@ -22,6 +22,16 @@ defmodule MegasPinakas.TimeSeriesTest do
 
       assert TimeSeries.from_reverse_timestamp(reverse) == {:ok, dt}
     end
+
+    test "rejects timestamps before epoch or past year 2286" do
+      assert_raise ArgumentError, ~r/out of supported range/, fn ->
+        TimeSeries.reverse_timestamp(~U[1969-12-31 23:59:59.999999Z])
+      end
+
+      assert_raise ArgumentError, ~r/out of supported range/, fn ->
+        TimeSeries.reverse_timestamp(~U[2287-01-01 00:00:00.000000Z])
+      end
+    end
   end
 
   describe "from_reverse_timestamp/1" do
@@ -30,8 +40,10 @@ defmodule MegasPinakas.TimeSeriesTest do
                {:ok, ~U[2024-01-15 10:00:00.000000Z]}
     end
 
-    test "returns error for invalid format" do
-      assert {:error, :invalid_format} = TimeSeries.from_reverse_timestamp("not_a_number")
+    test "returns error for invalid format, non-19-digit, or signed strings" do
+      for bad <- ["not_a_number", "123", "+000829468719999999", "-000829468719999999", ""] do
+        assert TimeSeries.from_reverse_timestamp(bad) == {:error, :invalid_format}
+      end
     end
   end
 
@@ -70,28 +82,48 @@ defmodule MegasPinakas.TimeSeriesTest do
 
       assert parsed.metric_id == "cpu#server#1"
     end
+
+    test "returns :invalid_format when row key has no '#' separator" do
+      assert TimeSeries.parse_row_key("0008294687199999999") == {:error, :invalid_format}
+      assert TimeSeries.parse_row_key("") == {:error, :invalid_format}
+    end
   end
 
-  describe "value validation" do
+  describe "value and tags validation" do
     test "write_point/6 rejects a nil value before issuing a request" do
       assert TimeSeries.write_point("p", "i", "t", "m", %{tags: %{a: 1}}) == {:error, :nil_value}
       assert TimeSeries.write_point("p", "i", "t", "m", %{value: nil}) == {:error, :nil_value}
     end
 
-    test "write_point/6 rejects terms with no encoding" do
+    test "write_point/6 rejects terms with no encoding and int64 overflow" do
       assert TimeSeries.write_point("p", "i", "t", "m", %{value: :atom}) ==
                {:error, {:unsupported_value, :atom}}
+
+      overflow = 9_223_372_036_854_775_808
+
+      assert TimeSeries.write_point("p", "i", "t", "m", %{value: overflow}) ==
+               {:error, {:unsupported_value, overflow}}
     end
 
-    test "write_point/6 returns an error tuple for a map Jason cannot encode" do
+    test "write_point/6 returns an error tuple for a map Jason cannot encode or invalid tags" do
       assert TimeSeries.write_point("p", "i", "t", "m", %{value: %{pair: {1, 2}}}) ==
                {:error, {:unsupported_value, %{pair: {1, 2}}}}
+
+      assert TimeSeries.write_point("p", "i", "t", "m", %{value: 1, tags: "not-a-map"}) ==
+               {:error, {:unsupported_tags, "not-a-map"}}
+
+      assert TimeSeries.write_point("p", "i", "t", "m", %{value: 1, tags: %{bad: {1, 2}}}) ==
+               {:error, {:unsupported_tags, %{bad: {1, 2}}}}
     end
 
     test "write_points/5 rejects the whole batch when any point has a nil value" do
       points = [%{metric_id: "m", value: 1}, %{metric_id: "m", value: nil}]
 
       assert TimeSeries.write_points("p", "i", "t", points) == {:error, :nil_value}
+    end
+
+    test "write_points/5 returns {:ok, []} on empty list without issuing an RPC" do
+      assert TimeSeries.write_points("p", "i", "t", []) == {:ok, []}
     end
   end
 end
@@ -241,6 +273,25 @@ defmodule MegasPinakas.TimeSeriesEmulatorTest do
     test ":limit caps the number of points, most recent first", %{metric: metric} do
       assert {:ok, points} = range(metric, @t0, @t3, limit: 2)
       assert values(points) == [2, 1]
+    end
+  end
+
+  describe "delimiter isolation and tagless overwrite" do
+    test "query_recent/5 does not collide with metrics sharing a '#' prefix", %{metric: metric} do
+      assert {:ok, _} = write(metric, 10, @t0)
+      assert {:ok, _} = write("#{metric}#server1", 99, @t1)
+      assert {:ok, _} = write("#{metric}#0foo", 88, @t2)
+
+      assert {:ok, points} = recent(metric)
+      assert values(points) == [10]
+    end
+
+    test "overwriting a tagged point without tags removes stale tags", %{metric: metric} do
+      assert {:ok, _} = write(metric, 1, @t0, tags: %{host: "srv1"})
+      assert {:ok, [%{value: 1, tags: %{"host" => "srv1"}}]} = recent(metric)
+
+      assert {:ok, _} = write(metric, 2, @t0)
+      assert {:ok, [%{value: 2, tags: %{}}]} = recent(metric)
     end
   end
 end

@@ -328,11 +328,44 @@ defmodule MegasPinakas.FilterTest do
   end
 
   describe "column_filter/2" do
-    test "creates a column filter as a chain" do
+    test "creates an exact ColumnRange filter" do
       filter = Filter.column_filter("cf", "name")
 
-      assert %RowFilter{filter: {:chain, chain}} = filter
-      assert length(chain.filters) == 2
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, "name"},
+                    end_qualifier: {:end_qualifier_closed, "name"}
+                  }}
+             } = filter
+    end
+
+    test "handles spaces, regex metacharacters, and raw binary qualifiers" do
+      for qualifier <- ["first name", "a.b+c*d?", <<0, 255, 128>>] do
+        assert %RowFilter{
+                 filter:
+                   {:column_range_filter,
+                    %ColumnRange{
+                      family_name: "cf",
+                      start_qualifier: {:start_qualifier_closed, ^qualifier},
+                      end_qualifier: {:end_qualifier_closed, ^qualifier}
+                    }}
+               } = Filter.column_filter("cf", qualifier)
+      end
+    end
+
+    test "uses open <<0>> upper bound for the empty qualifier" do
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, ""},
+                    end_qualifier: {:end_qualifier_open, <<0>>}
+                  }}
+             } = Filter.column_filter("cf", "")
     end
   end
 
@@ -488,33 +521,42 @@ defmodule MegasPinakas.FilterTest do
 
   describe "time_window_filter/2" do
     test "creates a filter for the last hour" do
+      before = System.system_time(:microsecond)
       filter = Filter.time_window_filter(:hour)
+      after_ts = System.system_time(:microsecond)
 
       assert %RowFilter{filter: {:timestamp_range_filter, range}} = filter
-      now = System.system_time(:microsecond)
-      # Should be within a few milliseconds of now
-      assert range.end_timestamp_micros > now - 100_000
-      assert range.end_timestamp_micros <= now
-      assert range.start_timestamp_micros < range.end_timestamp_micros
+      assert range.end_timestamp_micros >= before
+      assert range.end_timestamp_micros <= after_ts
+      assert range.end_timestamp_micros - range.start_timestamp_micros == 3_600_000_000
     end
 
     test "creates a filter for multiple units" do
+      before = System.system_time(:microsecond)
       filter = Filter.time_window_filter(:day, 7)
+      after_ts = System.system_time(:microsecond)
 
       assert %RowFilter{filter: {:timestamp_range_filter, range}} = filter
-      # 7 days in microseconds = 7 * 86400 * 1_000_000 = 604_800_000_000
-      diff = range.end_timestamp_micros - range.start_timestamp_micros
-      # Allow 1 second tolerance
-      assert_in_delta diff, 604_800_000_000, 1_000_000
+      assert range.end_timestamp_micros >= before
+      assert range.end_timestamp_micros <= after_ts
+      assert range.end_timestamp_micros - range.start_timestamp_micros == 604_800_000_000
     end
 
     test "supports various time units" do
-      # Just verify each unit doesn't crash
       assert %RowFilter{} = Filter.time_window_filter(:second)
       assert %RowFilter{} = Filter.time_window_filter(:minute)
       assert %RowFilter{} = Filter.time_window_filter(:hour)
       assert %RowFilter{} = Filter.time_window_filter(:day)
       assert %RowFilter{} = Filter.time_window_filter(:week)
+    end
+
+    test "rejects non-positive counts and unsupported units" do
+      assert_raise FunctionClauseError, fn -> Filter.time_window_filter(:hour, 0) end
+      assert_raise FunctionClauseError, fn -> Filter.time_window_filter(:hour, -5) end
+
+      assert_raise ArgumentError, ~r/unsupported time unit/, fn ->
+        Filter.time_window_filter(:decade, 1)
+      end
     end
   end
 
@@ -523,7 +565,7 @@ defmodule MegasPinakas.FilterTest do
       filter = Filter.row_key_prefix_filter("user#")
 
       assert %RowFilter{filter: {:row_key_regex_filter, regex}} = filter
-      assert regex == "user\\#\\C*"
+      assert regex == "user#\\C*"
     end
 
     test "escapes special characters so they match literally" do
@@ -536,6 +578,22 @@ defmodule MegasPinakas.FilterTest do
     test "an empty prefix matches every key" do
       assert %RowFilter{filter: {:row_key_regex_filter, "\\C*"}} =
                Filter.row_key_prefix_filter("")
+    end
+  end
+
+  describe "escape_re2/1" do
+    test "leaves ASCII spaces, #, and valid UTF-8 unescaped" do
+      assert Filter.escape_re2("user#first name café") == "user#first name café"
+    end
+
+    test "escapes all 14 RE2 metacharacters" do
+      assert Filter.escape_re2("\\.+*?()|[]{}^$") ==
+               "\\\\\\.\\+\\*\\?\\(\\)\\|\\[\\]\\{\\}\\^\\$"
+    end
+
+    test "hex-escapes control bytes and invalid UTF-8 bytes" do
+      assert Filter.escape_re2(<<0, ?\n, 0x1F, 0x7F, 0x80, 0xFF>>) ==
+               "\\x00\\x0A\\x1F\\x7F\\x80\\xFF"
     end
   end
 end

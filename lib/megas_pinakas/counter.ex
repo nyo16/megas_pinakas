@@ -44,7 +44,8 @@ defmodule MegasPinakas.Counter do
 
   # Compare-and-swap attempts before `increment_if_exists/8` reports contention.
   @cas_attempts 5
-
+  @int64_min -9_223_372_036_854_775_808
+  @int64_max 9_223_372_036_854_775_807
   # ============================================================================
   # Basic Counter Operations
   # ============================================================================
@@ -125,12 +126,12 @@ defmodule MegasPinakas.Counter do
   Gets the current value of a counter.
 
   Returns `{:ok, nil}` if the counter doesn't exist. Only the latest cell
-  version is fetched; a caller-supplied `:filter` is chained in front of that
-  restriction.
+  version is fetched; a caller-supplied `:filter` is chained after that
+  restriction so it cannot reveal older versions.
 
   ## Options
 
-    * `:filter` - Additional `RowFilter` applied before the latest-version restriction
+    * `:filter` - Additional `RowFilter` applied after the latest-version restriction
     * `:app_profile_id` - App profile to use for the request
 
   ## Examples
@@ -218,6 +219,10 @@ defmodule MegasPinakas.Counter do
         ) ::
           {:ok, map()} | {:error, term()}
   def increment_many(project, instance, table, row_key, counters, opts \\ [])
+
+  def increment_many(_project, _instance, _table, _row_key, [], _opts), do: {:ok, %{}}
+
+  def increment_many(project, instance, table, row_key, counters, opts)
       when is_list(counters) do
     rules =
       Enum.map(counters, fn {family, qualifier, amount} ->
@@ -308,8 +313,9 @@ defmodule MegasPinakas.Counter do
 
     with {:ok, row} <- MegasPinakas.read_row(project, instance, table, row_key, read_opts),
          old_bytes when is_binary(old_bytes) <- MegasPinakas.get_cell(row, family, qualifier),
-         {:ok, old} <- Types.decode(:integer, old_bytes) do
-      case cas_swap(target, old_bytes, old + amount) do
+         {:ok, old} <- Types.decode(:integer, old_bytes),
+         {:ok, new_value} <- checked_add(old, amount) do
+      case cas_swap(target, old_bytes, new_value) do
         {:ok, %{predicate_matched: true}} -> {:ok, :applied}
         {:ok, %{predicate_matched: false}} -> cas_increment(target, amount, attempts - 1)
         {:error, reason} -> {:error, reason}
@@ -317,6 +323,16 @@ defmodule MegasPinakas.Counter do
     else
       nil -> {:ok, :not_applied}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp checked_add(old, amount) do
+    sum = old + amount
+
+    if sum >= @int64_min and sum <= @int64_max do
+      {:ok, sum}
+    else
+      {:error, :integer_overflow}
     end
   end
 
@@ -402,39 +418,29 @@ defmodule MegasPinakas.Counter do
   # ============================================================================
 
   # The counter column, latest version only. A caller-provided `:filter` runs
-  # first so it can only narrow the result, never widen it to older versions.
+  # after the limit so it can only narrow the latest cell, never reveal stale versions.
   defp latest_cell_filter(family, qualifier, opts) do
     base = [Filter.column_filter(family, qualifier), Filter.cells_per_column_limit_filter(1)]
 
     case Keyword.get(opts, :filter) do
       nil -> Filter.chain_filters(base)
-      extra -> Filter.chain_filters([extra | base])
+      extra -> Filter.chain_filters(base ++ [extra])
     end
   end
 
-  defp extract_all_counter_values(response, counters) do
-    case response.row do
-      nil ->
-        {:ok, %{}}
+  defp extract_all_counter_values(%{row: nil}, _counters), do: {:ok, %{}}
 
-      row ->
-        results =
-          Enum.reduce(counters, %{}, fn {family, qualifier, _amount}, acc ->
-            key = "#{family}:#{qualifier}"
-            value = MegasPinakas.get_cell(row, family, qualifier)
-            Map.put(acc, key, decode_integer_value(value))
-          end)
+  defp extract_all_counter_values(%{row: row}, counters) do
+    Enum.reduce_while(counters, {:ok, %{}}, fn {family, qualifier, _amount}, {:ok, acc} ->
+      key = "#{family}:#{qualifier}"
 
-        {:ok, results}
-    end
+      case decode_counter_cell(MegasPinakas.get_cell(row, family, qualifier)) do
+        {:ok, value} -> {:cont, {:ok, Map.put(acc, key, value)}}
+        {:error, reason} -> {:halt, {:error, {:decode, key, reason}}}
+      end
+    end)
   end
 
-  defp decode_integer_value(nil), do: nil
-
-  defp decode_integer_value(value) do
-    case Types.decode(:integer, value) do
-      {:ok, v} -> v
-      {:error, _} -> nil
-    end
-  end
+  defp decode_counter_cell(nil), do: {:ok, nil}
+  defp decode_counter_cell(value), do: Types.decode(:integer, value)
 end
