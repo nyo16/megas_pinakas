@@ -4,7 +4,7 @@ An Elixir client library for Google Cloud BigTable, providing a high-level inter
 
 ## Requirements
 
-Elixir 1.18 or later (the locked `googleapis` 0.1.0, pulled in by `grpc`, requires it).
+Elixir 1.18+ and Erlang/OTP 27+ (`googleapis` 0.1.0 requires Elixir 1.18+; `cowlib >= 2.21` pulled in by `grpc_connection_pool` / `gun` uses OTP 27 `maybe` syntax).
 
 ## Installation
 
@@ -29,7 +29,7 @@ The application starts two gRPC connection pools:
   admin RPCs from a separate host; the Data API host answers them with
   `UNIMPLEMENTED`.
 
-Both pools are sized by `:default_pool_size` (default 10). In emulator mode both
+Both pools are sized by `:default_pool_size` (default 5). In emulator mode both
 point at the emulator.
 
 ### Development with Emulator
@@ -63,15 +63,28 @@ export BIGTABLE_EMULATOR_HOST=[::1]:8086       # IPv6 literals must be bracketed
 An unparsable value (`host:abc`, `host:`, `:8086`, unbracketed IPv6) raises
 `ArgumentError` at boot rather than failing later as a connection error.
 
-### Custom Data pool configuration
+### Custom pool configuration
 
 `config :megas_pinakas, GrpcConnectionPool, ...` (see
-`GrpcConnectionPool.Config.from_env/2`) replaces the derived **Data** pool
-configuration verbatim; `pool.name` is always forced to `MegasPinakas.ConnectionPool`.
-An invalid config raises `ArgumentError` at boot. The Admin pool is never built
-from this key: it always follows `:default_pool_size` and the emulator settings,
-and a `type: :local` Data endpoint puts both pools in emulator mode
-(`MegasPinakas.Config.emulator?/0` returns `true`, no auth metadata is sent).
+`GrpcConnectionPool.Config.from_env/2`) configures the **Data** pool
+(`pool.name` is forced to `MegasPinakas.ConnectionPool`). Place custom TLS
+configuration in `config/runtime.exs` (e.g.
+`ssl: GrpcConnectionPool.Config.default_production_ssl()`) rather than
+compile-time `config/prod.exs` so releases load the runtime CA store and avoid
+unserializable hostname-check functions in `sys.config`. Any non-`:local`
+endpoint must specify verified TLS (`:ssl` non-empty keyword list or
+`%GRPC.Credential{}` with non-empty `:ssl`, without `verify: :verify_none`);
+omitting TLS, passing `ssl: []`, or passing `credentials: false` raises
+`ArgumentError` at boot. The **Admin** pool (`MegasPinakas.AdminConnectionPool`)
+inherits TLS, connection, interceptor, and pool settings from this key,
+overriding only `endpoint.host` to `bigtableadmin.googleapis.com` (or keeping
+the local host for `type: :local`). `BIGTABLE_EMULATOR_HOST` always takes
+precedence over both `GrpcConnectionPool` and `:emulator` across both pools and
+`emulator?/0`.
+
+> **Note on `grpc` client pooling:** Do not enable `grpc`'s built-in
+> `pool_enabled: true` alongside `MegasPinakas` — `MegasPinakas` already manages
+> dedicated `GrpcConnectionPool` pools for Data and Admin channels.
 
 ### Production with Goth Authentication
 
@@ -83,10 +96,11 @@ gcloud fallback is **disabled in production builds**. It shells out to
 development.
 
 Goth is an **optional** dependency of this library: add `{:goth, "~> 1.4"}` to
-your own `deps`. If `:goth` is configured but the library is not compiled in,
-token fetches fail with `{:error, :goth_not_available}`; there is no silent
-fallback to the gcloud CLI.
-
+your own `deps` (ensure transitive HTTP/TLS deps such as `finch`, `mint`, and
+`castore` are kept up to date with `mix hex.audit`). If `:goth` is configured,
+token fetches fail closed (`{:error, :goth_not_available}` when absent or
+`{:error, {:goth_error, reason}}` on failure); there is no silent fallback to
+the gcloud CLI.
 Tokens are cached by `MegasPinakas.Auth.Cache`, so a warm `request_opts/0` is a
 lock-free ETS read (~270 ns) rather than a token fetch per RPC.
 
@@ -167,10 +181,10 @@ A refresh failure is cached for 5 seconds, so a broken credential does not
 re-run the token source (or log) on every RPC; `MegasPinakas.Auth.Cache.invalidate/1`
 clears it once the credential is fixed. Failure reasons you may see:
 `{:token_source_error, msg}`, `{:token_source_exit, kind, reason}`,
-`{:invalid_token_source_result, term}`, `{:goth_exit, {:noproc, _}}` (Goth
-process not started under that name), `:goth_not_available`,
+`{:invalid_token_source_result, shape}` (structural shape only — raw values are
+redacted), `{:goth_error, reason}`, `{:goth_exit, {:noproc, _}}` (Goth process
+not started under that name), `:goth_not_available`, `:token_refresh_timeout`,
 `:gcloud_fallback_disabled`, `:gcloud_timeout`.
-
 ### Custom token sources
 
 If Goth does not fit your setup (workload identity federation, a shared token
@@ -718,8 +732,9 @@ alias MegasPinakas.CounterTTL
 {:ok, count} = CounterTTL.increment(project, instance, "rate_limits", "api:user#123",
   "limits", "requests", bucket: :minute)
 
-# Check rate limit
-case CounterTTL.check_rate_limit(project, instance, "rate_limits", "api:user#123", 100, bucket: :minute) do
+# Check rate limit (pass :family and :qualifier if not using the defaults "counters"/"count")
+case CounterTTL.check_rate_limit(project, instance, "rate_limits", "api:user#123", 100,
+  bucket: :minute, family: "limits", qualifier: "requests") do
   {:ok, current_count} -> IO.puts("Under limit: #{current_count}")
   {:error, :rate_limited, reset_at} -> IO.puts("Rate limited until #{reset_at}")
 end

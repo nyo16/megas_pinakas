@@ -44,13 +44,16 @@ defmodule MegasPinakas.TimeSeries do
 
   alias Google.Bigtable.V2.RowRange
   alias MegasPinakas
+  alias MegasPinakas.Batch
+  alias MegasPinakas.Filter
   alias MegasPinakas.Row
   alias MegasPinakas.RowKey
   alias MegasPinakas.Types
 
   # Max timestamp for reverse ordering (year 2286 in microseconds)
   @max_timestamp 9_999_999_999_999_999
-
+  @int64_min -9_223_372_036_854_775_808
+  @int64_max 9_223_372_036_854_775_807
   @default_family "data"
   @value_qualifier "value"
   @type_qualifier "value_type"
@@ -125,19 +128,19 @@ defmodule MegasPinakas.TimeSeries do
   def write_points(project, instance, table, points, opts \\ []) when is_list(points) do
     family = Keyword.get(opts, :family, @default_family)
 
-    entries =
-      Enum.reduce_while(points, {:ok, []}, fn point, {:ok, acc} ->
+    result =
+      Enum.reduce_while(points, {:ok, Batch.new()}, fn point, {:ok, batch} ->
         metric_id = Map.fetch!(point, :metric_id)
         timestamp = Map.get(point, :timestamp, DateTime.utc_now())
 
         case build_row(metric_id, timestamp, point, family) do
-          {:ok, row} -> {:cont, {:ok, [Row.to_entry(row) | acc]}}
+          {:ok, row} -> {:cont, {:ok, Batch.add(batch, row)}}
           {:error, _} = error -> {:halt, error}
         end
       end)
 
-    with {:ok, reversed} <- entries do
-      MegasPinakas.mutate_rows(project, instance, table, Enum.reverse(reversed), opts)
+    with {:ok, batch} <- result do
+      Batch.write(batch, project, instance, table, opts)
     end
   end
 
@@ -169,10 +172,16 @@ defmodule MegasPinakas.TimeSeries do
   def query_recent(project, instance, table, metric_id, opts \\ []) do
     limit = Keyword.get(opts, :limit, 100)
 
-    # Use prefix range for this metric
-    row_range = MegasPinakas.row_range_prefix("#{metric_id}#")
+    # Closed 19-digit range bounds the scan in O(1), and the row-key regex in
+    # read_points/7 rejects non-timestamp suffixes (e.g. "cpu#0foo") while
+    # preventing collisions with metrics containing "#" (e.g. "cpu#server1").
+    row_range =
+      MegasPinakas.row_range_closed(
+        "#{metric_id}#0000000000000000000",
+        "#{metric_id}#9999999999999999999"
+      )
 
-    read_points(project, instance, table, row_range, limit, opts)
+    read_points(project, instance, table, metric_id, row_range, limit, opts)
   end
 
   @doc """
@@ -230,7 +239,7 @@ defmodule MegasPinakas.TimeSeries do
           end_key: {:end_key_closed, time_series_row_key(metric_id, start_time)}
         }
 
-        read_points(project, instance, table, row_range, limit, opts)
+        read_points(project, instance, table, metric_id, row_range, limit, opts)
     end
   end
 
@@ -262,6 +271,13 @@ defmodule MegasPinakas.TimeSeries do
   @spec reverse_timestamp(DateTime.t()) :: String.t()
   def reverse_timestamp(%DateTime{} = timestamp) do
     micros = DateTime.to_unix(timestamp, :microsecond)
+
+    unless micros >= 0 and micros <= @max_timestamp do
+      raise ArgumentError,
+            "timestamp #{inspect(timestamp)} (#{micros}us) is out of supported range " <>
+              "0..#{@max_timestamp}us"
+    end
+
     reverse = @max_timestamp - micros
     # Pad to fixed width for proper sorting
     String.pad_leading(Integer.to_string(reverse), 19, "0")
@@ -275,16 +291,22 @@ defmodule MegasPinakas.TimeSeries do
       {:ok, dt} = MegasPinakas.TimeSeries.from_reverse_timestamp("0008294687199999999")
   """
   @spec from_reverse_timestamp(String.t()) :: {:ok, DateTime.t()} | {:error, term()}
-  def from_reverse_timestamp(reverse_str) do
-    case Integer.parse(reverse_str) do
-      {reverse, ""} ->
-        micros = @max_timestamp - reverse
-        DateTime.from_unix(micros, :microsecond)
-
-      _ ->
-        {:error, :invalid_format}
+  def from_reverse_timestamp(reverse_str)
+      when is_binary(reverse_str) and byte_size(reverse_str) == 19 do
+    if all_ascii_digits?(reverse_str) do
+      reverse = String.to_integer(reverse_str)
+      micros = @max_timestamp - reverse
+      DateTime.from_unix(micros, :microsecond)
+    else
+      {:error, :invalid_format}
     end
   end
+
+  def from_reverse_timestamp(_), do: {:error, :invalid_format}
+
+  defp all_ascii_digits?(<<>>), do: true
+  defp all_ascii_digits?(<<d, rest::binary>>) when d in ?0..?9, do: all_ascii_digits?(rest)
+  defp all_ascii_digits?(_), do: false
 
   @doc """
   Parses a time-series row key.
@@ -295,15 +317,13 @@ defmodule MegasPinakas.TimeSeries do
         MegasPinakas.TimeSeries.parse_row_key("cpu:server1#0008294687199999999")
   """
   @spec parse_row_key(String.t()) :: {:ok, map()} | {:error, term()}
-  def parse_row_key(row_key) do
-    {metric_id, reverse_ts} = RowKey.split_suffix(row_key)
-
-    case from_reverse_timestamp(reverse_ts) do
-      {:ok, timestamp} ->
-        {:ok, %{metric_id: metric_id, timestamp: timestamp}}
-
-      {:error, reason} ->
-        {:error, reason}
+  def parse_row_key(row_key) when is_binary(row_key) do
+    with {:ok, {metric_id, reverse_ts}} <- RowKey.split_suffix(row_key),
+         {:ok, timestamp} <- from_reverse_timestamp(reverse_ts) do
+      {:ok, %{metric_id: metric_id, timestamp: timestamp}}
+    else
+      :error -> {:error, :invalid_format}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -312,7 +332,8 @@ defmodule MegasPinakas.TimeSeries do
   # ============================================================================
 
   defp build_row(metric_id, %DateTime{} = timestamp, data, family) do
-    with {:ok, {tag, bytes}} <- encode_value(Map.get(data, :value)) do
+    with {:ok, {tag, bytes}} <- encode_value(Map.get(data, :value)),
+         {:ok, tags_action} <- encode_tags(Map.get(data, :tags)) do
       row =
         metric_id
         |> time_series_row_key(timestamp)
@@ -320,16 +341,35 @@ defmodule MegasPinakas.TimeSeries do
         |> Row.put_datetime(family, @timestamp_qualifier, timestamp)
         |> Row.put_binary(family, @value_qualifier, bytes)
         |> Row.put_string(family, @type_qualifier, tag)
+        |> apply_tags(family, tags_action)
 
-      case Map.get(data, :tags, %{}) do
-        tags when map_size(tags) > 0 -> {:ok, Row.put_json(row, family, @tags_qualifier, tags)}
-        _ -> {:ok, row}
-      end
+      {:ok, row}
     end
   end
 
+  defp encode_tags(nil), do: {:ok, :delete}
+  defp encode_tags(tags) when is_map(tags) and map_size(tags) == 0, do: {:ok, :delete}
+
+  defp encode_tags(tags) when is_map(tags) do
+    case Jason.encode(tags) do
+      {:ok, json} -> {:ok, {:put, json}}
+      {:error, _} -> {:error, {:unsupported_tags, tags}}
+    end
+  end
+
+  defp encode_tags(other), do: {:error, {:unsupported_tags, other}}
+
+  defp apply_tags(row, family, :delete), do: Row.delete_cell(row, family, @tags_qualifier)
+
+  defp apply_tags(row, family, {:put, json}),
+    do: Row.put_binary(row, family, @tags_qualifier, json)
+
   defp encode_value(nil), do: {:error, :nil_value}
-  defp encode_value(v) when is_integer(v), do: {:ok, {"i", Types.encode(:integer, v)}}
+
+  defp encode_value(v) when is_integer(v) and v >= @int64_min and v <= @int64_max do
+    {:ok, {"i", Types.encode(:integer, v)}}
+  end
+
   defp encode_value(v) when is_float(v), do: {:ok, {"f", Types.encode(:float, v)}}
   defp encode_value(v) when is_binary(v), do: {:ok, {"s", v}}
   # Booleans, maps and lists go through Jason directly: `Types.encode(:json)`
@@ -344,16 +384,24 @@ defmodule MegasPinakas.TimeSeries do
 
   defp encode_value(v), do: {:error, {:unsupported_value, v}}
 
-  defp read_points(project, instance, table, row_range, limit, opts) do
+  defp read_points(project, instance, table, metric_id, row_range, limit, opts) do
     family = Keyword.get(opts, :family, @default_family)
 
-    # Only :app_profile_id is forwarded. A caller filter could drop the
-    # value_type/ts columns and silently degrade decoding.
+    filter =
+      Filter.chain_filters([
+        Filter.row_key_regex_filter("#{Filter.escape_re2(metric_id)}#[0-9]{19}"),
+        Filter.family_filter(family),
+        Filter.cells_per_column_limit_filter(1)
+      ])
+
+    # Only :app_profile_id and :timeout are forwarded. A caller filter could
+    # drop the value_type/ts columns and silently degrade decoding.
     read_opts =
       opts
-      |> Keyword.take([:app_profile_id])
+      |> Keyword.take([:app_profile_id, :timeout])
       |> Keyword.put(:rows, MegasPinakas.row_set_from_ranges([row_range]))
       |> Keyword.put(:rows_limit, limit)
+      |> Keyword.put(:filter, filter)
 
     case MegasPinakas.read_rows(project, instance, table, read_opts) do
       {:ok, rows} -> {:ok, Enum.map(rows, &parse_point(&1, family))}

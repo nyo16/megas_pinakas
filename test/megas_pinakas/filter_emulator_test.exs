@@ -106,6 +106,52 @@ defmodule MegasPinakas.FilterEmulatorTest do
         assert MegasPinakas.get_family(r, "cf") |> Map.keys() == ["status"]
       end
     end
+
+    test "matches qualifiers with spaces, RE2 metacharacters, binary bytes, and empty string" do
+      row_key = "col_edge#1"
+
+      qualifiers = [
+        {"first name", "Alice"},
+        {"a.b+c*d?", "meta"},
+        {<<0, 255, 128>>, "raw"},
+        {"", "empty_qual"}
+      ]
+
+      mutations =
+        Enum.map(qualifiers, fn {q, v} -> MegasPinakas.set_cell("cf", q, v) end)
+
+      assert {:ok, _} =
+               MegasPinakas.mutate_row(
+                 Emulator.project(),
+                 Emulator.instance(),
+                 @table,
+                 row_key,
+                 mutations
+               )
+
+      try do
+        for {q, expected} <- qualifiers do
+          assert {:ok, row} =
+                   MegasPinakas.read_row(
+                     Emulator.project(),
+                     Emulator.instance(),
+                     @table,
+                     row_key,
+                     filter: Filter.column_filter("cf", q)
+                   )
+
+          assert MegasPinakas.get_family(row, "cf") == %{q => expected}
+        end
+      after
+        MegasPinakas.mutate_row(
+          Emulator.project(),
+          Emulator.instance(),
+          @table,
+          row_key,
+          [MegasPinakas.delete_from_row()]
+        )
+      end
+    end
   end
 
   describe "value_regex_filter/1" do

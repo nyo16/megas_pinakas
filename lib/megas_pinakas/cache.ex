@@ -187,7 +187,11 @@ defmodule MegasPinakas.Cache do
   """
   @spec get_many(String.t(), String.t(), String.t(), [String.t()], keyword()) ::
           {:ok, map()} | {:error, term()}
-  def get_many(project, instance, table, keys, opts \\ []) when is_list(keys) do
+  def get_many(project, instance, table, keys, opts \\ [])
+
+  def get_many(_project, _instance, _table, [], _opts), do: {:ok, %{}}
+
+  def get_many(project, instance, table, keys, opts) when is_list(keys) do
     {family, qualifier} = column(opts)
 
     read_opts =
@@ -248,15 +252,12 @@ defmodule MegasPinakas.Cache do
   def delete_many(project, instance, table, keys, opts \\ []) when is_list(keys) do
     {family, qualifier} = column(opts)
 
-    entries =
-      Enum.map(keys, fn key ->
-        %{
-          row_key: key,
-          mutations: [MegasPinakas.delete_from_column(family, qualifier)]
-        }
+    batch =
+      Enum.reduce(keys, Batch.new(), fn key, acc ->
+        Batch.add(acc, key, [MegasPinakas.delete_from_column(family, qualifier)])
       end)
 
-    MegasPinakas.mutate_rows(project, instance, table, entries, opts)
+    Batch.write(batch, project, instance, table, opts)
   end
 
   # ============================================================================
@@ -301,7 +302,7 @@ defmodule MegasPinakas.Cache do
         Filter.cells_per_column_limit_filter(1)
       ])
 
-    opts |> Keyword.take([:app_profile_id]) |> Keyword.put(:filter, filter)
+    opts |> Keyword.take([:app_profile_id, :timeout]) |> Keyword.put(:filter, filter)
   end
 
   defp envelope(value, opts) do
@@ -364,9 +365,15 @@ defmodule MegasPinakas.Cache do
 
   defp unwrap(raw) do
     case Types.decode(:term, raw) do
-      {:ok, %{v: _, exp: exp} = entry} when is_nil(exp) or is_integer(exp) -> {:ok, entry}
-      {:ok, _other} -> {:error, :invalid_cache_entry}
-      {:error, reason} -> {:error, reason}
+      {:ok, %{v: _, exp: exp} = entry}
+      when not is_struct(entry) and map_size(entry) == 2 and (is_nil(exp) or is_integer(exp)) ->
+        {:ok, entry}
+
+      {:ok, _other} ->
+        {:error, :invalid_cache_entry}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

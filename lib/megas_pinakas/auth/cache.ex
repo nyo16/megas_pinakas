@@ -128,11 +128,13 @@ defmodule MegasPinakas.Auth.Cache do
 
     case peek() do
       {:ok, token, expires_at} when expires_at - now > @refresh_margin_seconds -> {:ok, token}
-      _ -> recent_failure(now)
+      _ -> recent_failure()
     end
   end
 
-  defp recent_failure(now) do
+  defp recent_failure do
+    now = monotonic_now()
+
     case :ets.lookup(@table, :failure) do
       [{:failure, reason, until}] when until > now -> {:error, reason}
       _ -> :stale
@@ -144,20 +146,41 @@ defmodule MegasPinakas.Auth.Cache do
   defp request_refresh(server) do
     GenServer.call(server, :refresh, @refresh_timeout)
   catch
+    :exit, {:timeout, _} ->
+      Logger.warning(
+        "MegasPinakas.Auth.Cache refresh timed out after #{@refresh_timeout}ms; " <>
+          "failing request instead of bypassing the cache"
+      )
+
+      {:error, :token_refresh_timeout}
+
     # The cache is part of the application's supervision tree, so this only
     # happens when the library is used without its application started (or
     # mid-shutdown). Degrade to an uncached fetch rather than failing the RPC.
-    :exit, reason ->
-      Logger.warning("""
-      MegasPinakas.Auth.Cache is unavailable (#{inspect(reason)}); \
-      fetching an uncached token. Every request will pay the full token cost \
-      until the cache is running.
-      """)
+    :exit, {reason, _} when reason in [:noproc, :shutdown] ->
+      fallback_uncached_fetch(reason)
 
-      case fetch_from_source() do
-        {:ok, %{token: token}} -> {:ok, token}
-        {:error, reason} -> {:error, reason}
-      end
+    :exit, {{:shutdown, _} = reason, _} ->
+      fallback_uncached_fetch(reason)
+
+    :exit, reason when reason in [:noproc, :shutdown] ->
+      fallback_uncached_fetch(reason)
+
+    :exit, reason ->
+      {:error, {:cache_exit, reason}}
+  end
+
+  defp fallback_uncached_fetch(reason) do
+    Logger.warning("""
+    MegasPinakas.Auth.Cache is unavailable (#{inspect(reason)}); \
+    fetching an uncached token. Every request will pay the full token cost \
+    until the cache is running.
+    """)
+
+    case fetch_from_source() do
+      {:ok, %{token: token}} -> {:ok, token}
+      {:error, fetch_reason} -> {:error, fetch_reason}
+    end
   end
 
   # ==========================================================================
@@ -201,7 +224,7 @@ defmodule MegasPinakas.Auth.Cache do
         {:ok, token}
 
       {:error, reason} ->
-        :ets.insert(@table, {:failure, reason, now() + @failure_ttl_seconds})
+        :ets.insert(@table, {:failure, reason, monotonic_now() + @failure_ttl_seconds})
         {:error, reason}
     end
   end
@@ -220,13 +243,37 @@ defmodule MegasPinakas.Auth.Cache do
         error
 
       other ->
-        {:error, {:invalid_token_source_result, other}}
+        {:error, {:invalid_token_source_result, redact_result_shape(other)}}
     end
   rescue
     e -> {:error, {:token_source_error, Exception.message(e)}}
   catch
     kind, reason -> {:error, {:token_source_exit, kind, reason}}
   end
+
+  # Returns only structural shape metadata (never raw values) so a misbehaving
+  # token source cannot leak a Bearer token into error tuples or logs.
+  @doc false
+  @spec redact_result_shape(term()) :: term()
+  def redact_result_shape({:ok, value}), do: {:ok, redact_result_shape(value)}
+
+  def redact_result_shape(map) when is_map(map) do
+    atom_keys = map |> Map.keys() |> Enum.filter(&is_atom/1) |> Enum.sort()
+    {:map, atom_keys}
+  end
+
+  def redact_result_shape(tuple) when is_tuple(tuple), do: {:tuple, tuple_size(tuple)}
+  def redact_result_shape(nil), do: nil
+  def redact_result_shape(value) when is_boolean(value), do: :boolean
+  def redact_result_shape(value) when is_atom(value), do: :atom
+  def redact_result_shape(value) when is_binary(value), do: :binary
+  def redact_result_shape(value) when is_integer(value), do: :integer
+  def redact_result_shape(value) when is_float(value), do: :float
+  def redact_result_shape(value) when is_list(value), do: :list
+  def redact_result_shape(value) when is_pid(value), do: :pid
+  def redact_result_shape(value) when is_function(value), do: :function
+  def redact_result_shape(_other), do: :other
+  defp monotonic_now, do: System.monotonic_time(:second)
 
   # The single clock behind token expiry. `MegasPinakas.Auth` stamps `expires_at`
   # with this and the cache compares against it, so the two must not drift apart.

@@ -9,23 +9,27 @@ defmodule MegasPinakas.RowKey do
   @separator "#"
 
   @doc """
-  Splits a row key into `{prefix, suffix}` on the last `#`.
+  Splits a row key into `{:ok, {prefix, suffix}}` on the last `#`, or `:error`
+  when the key contains no `#` separator.
 
   Separators inside the prefix are preserved, so `"api#v1#endpoint#123"` yields
-  `{"api#v1#endpoint", "123"}`. A key with no separator yields an empty prefix.
+  `{:ok, {"api#v1#endpoint", "123"}}`.
   """
-  @spec split_suffix(String.t()) :: {String.t(), String.t()}
+  @spec split_suffix(String.t()) :: {:ok, {String.t(), String.t()}} | :error
   def split_suffix(row_key) when is_binary(row_key) do
-    [suffix | reversed_prefix] =
-      row_key
-      |> String.split(@separator)
-      |> Enum.reverse()
+    case String.split(row_key, @separator) do
+      [_single] ->
+        :error
 
-    prefix =
-      reversed_prefix
-      |> Enum.reverse()
-      |> Enum.join(@separator)
+      parts ->
+        [suffix | reversed_prefix] = Enum.reverse(parts)
 
-    {prefix, suffix}
+        prefix =
+          reversed_prefix
+          |> Enum.reverse()
+          |> Enum.join(@separator)
+
+        {:ok, {prefix, suffix}}
+    end
   end
 end

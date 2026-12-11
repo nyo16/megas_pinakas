@@ -321,7 +321,7 @@ defmodule MegasPinakas.Filter do
   """
   @spec family_filter(String.t()) :: %RowFilter{}
   def family_filter(family_name) when is_binary(family_name) do
-    %RowFilter{filter: {:family_name_regex_filter, "^#{Regex.escape(family_name)}$"}}
+    %RowFilter{filter: {:family_name_regex_filter, "^#{escape_re2(family_name)}$"}}
   end
 
   @doc ~S"""
@@ -343,17 +343,28 @@ defmodule MegasPinakas.Filter do
   @doc """
   Creates a filter that matches a specific column (family + qualifier).
 
+  Uses `column_range_filter/2` with equal closed start and end bounds so
+  arbitrary binary qualifiers (including spaces, regex metacharacters, and
+  non-UTF-8 bytes) match exactly without regex compilation.
+
   ## Examples
 
       MegasPinakas.Filter.column_filter("cf", "name")
   """
-  @spec column_filter(String.t(), String.t()) :: %RowFilter{}
+  @spec column_filter(String.t(), binary()) :: %RowFilter{}
+  def column_filter(family_name, "") when is_binary(family_name) do
+    column_range_filter(family_name,
+      start_qualifier_closed: "",
+      end_qualifier_open: <<0>>
+    )
+  end
+
   def column_filter(family_name, column_qualifier)
       when is_binary(family_name) and is_binary(column_qualifier) do
-    chain_filters([
-      family_filter(family_name),
-      %RowFilter{filter: {:column_qualifier_regex_filter, "^#{Regex.escape(column_qualifier)}$"}}
-    ])
+    column_range_filter(family_name,
+      start_qualifier_closed: column_qualifier,
+      end_qualifier_closed: column_qualifier
+    )
   end
 
   # ============================================================================
@@ -561,27 +572,35 @@ defmodule MegasPinakas.Filter do
       # Cells from the last 30 minutes
       MegasPinakas.Filter.time_window_filter(:minute, 30)
   """
-  @spec time_window_filter(atom(), pos_integer()) :: %RowFilter{}
-  def time_window_filter(unit, count \\ 1) do
-    now = System.system_time(:microsecond)
+  @time_window_micros %{
+    second: 1_000_000,
+    minute: 60_000_000,
+    hour: 3_600_000_000,
+    day: 86_400_000_000,
+    week: 604_800_000_000
+  }
 
+  @spec time_window_filter(atom(), pos_integer()) :: %RowFilter{}
+  def time_window_filter(unit, count \\ 1) when is_integer(count) and count > 0 do
     micros_per_unit =
-      case unit do
-        :second -> 1_000_000
-        :minute -> 60_000_000
-        :hour -> 3_600_000_000
-        :day -> 86_400_000_000
-        :week -> 604_800_000_000
+      case Map.fetch(@time_window_micros, unit) do
+        {:ok, micros} ->
+          micros
+
+        :error ->
+          raise ArgumentError,
+                "unsupported time unit #{inspect(unit)}; expected one of :second, :minute, :hour, :day, :week"
       end
 
-    start_time = now - micros_per_unit * count
+    now = System.system_time(:microsecond)
+    start_time = max(now - micros_per_unit * count, 0)
     timestamp_range_filter(start_time, now)
   end
 
   @doc ~S"""
   Creates a filter for rows whose key starts with `prefix`.
 
-  Builds `row_key_regex_filter(Regex.escape(prefix) <> "\\C*")`. The `\C*`
+  Builds `row_key_regex_filter(escape_re2(prefix) <> "\\C*")`. The `\C*`
   tail is what makes this a prefix match: BigTable regexes must match the
   whole key, so a bare escaped prefix would only match the row keyed exactly
   `prefix`.
@@ -591,8 +610,68 @@ defmodule MegasPinakas.Filter do
       MegasPinakas.Filter.row_key_prefix_filter("user#")
       # => matches "user#", "user#1", "user#2", not "admin#1"
   """
-  @spec row_key_prefix_filter(String.t()) :: %RowFilter{}
+  @spec row_key_prefix_filter(binary()) :: %RowFilter{}
   def row_key_prefix_filter(prefix) when is_binary(prefix) do
-    row_key_regex_filter(Regex.escape(prefix) <> "\\C*")
+    row_key_regex_filter(escape_re2(prefix) <> "\\C*")
   end
+
+  @re2_meta [?\\, ?., ?+, ?*, ??, ?(, ?), ?|, ?[, ?], ?{, ?}, ?^, ?$]
+
+  @doc ~S"""
+  Escapes a binary so it matches literally in a BigTable RE2 regex filter.
+
+  Unlike `Regex.escape/1` (which targets PCRE and escapes spaces as `\ `, an
+  invalid escape in RE2), this escapes only the 14 RE2 metacharacters
+  (`\ . + * ? ( ) | [ ] { } ^ $`) and hex-escapes control bytes and invalid
+  UTF-8 bytes as `\xHH`.
+
+  Note: RE2's `\xHH` escapes for bytes `0x80..0xFF` match Unicode code points
+  in UTF-8 mode rather than raw bytes. For arbitrary non-UTF-8 binary row-key
+  prefixes, prefer `MegasPinakas.row_range_prefix/1`.
+
+  ## Examples
+
+      iex> MegasPinakas.Filter.escape_re2("user#a.b c")
+      "user#a\\.b c"
+
+      iex> MegasPinakas.Filter.escape_re2(<<0, 0xFF>>)
+      "\\x00\\xFF"
+  """
+  @spec escape_re2(binary()) :: String.t()
+  def escape_re2(binary) when is_binary(binary) do
+    binary
+    |> do_escape_re2([])
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
+  defp do_escape_re2(<<>>, acc), do: acc
+
+  defp do_escape_re2(<<c, rest::binary>>, acc) when c in @re2_meta do
+    do_escape_re2(rest, [<<?\\, c>> | acc])
+  end
+
+  defp do_escape_re2(<<b, rest::binary>>, acc) when b < 0x20 or b == 0x7F do
+    do_escape_re2(rest, [hex_escape(b) | acc])
+  end
+
+  defp do_escape_re2(<<c, rest::binary>>, acc) when c < 0x80 do
+    do_escape_re2(rest, [c | acc])
+  end
+
+  defp do_escape_re2(<<c::utf8, rest::binary>>, acc) do
+    do_escape_re2(rest, [<<c::utf8>> | acc])
+  end
+
+  defp do_escape_re2(<<b, rest::binary>>, acc) do
+    do_escape_re2(rest, [hex_escape(b) | acc])
+  end
+
+  defp hex_escape(byte) do
+    <<hi::4, lo::4>> = <<byte>>
+    <<"\\x", hex_digit(hi), hex_digit(lo)>>
+  end
+
+  defp hex_digit(n) when n < 10, do: ?0 + n
+  defp hex_digit(n), do: ?A + n - 10
 end

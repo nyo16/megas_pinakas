@@ -1,6 +1,6 @@
 services:
   bigtable-emulator:
-    image: google/cloud-sdk:latest
+    image: google/cloud-sdk:489.0.0-emulators
     ports:
       - "8086:8086"
     command: >

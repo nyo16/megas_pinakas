@@ -245,6 +245,178 @@ defmodule MegasPinakas.StreamingTest do
       assert length(rows) == 2
       assert calls.() == 2
     end
+
+    test "treats empty end_key on RowRange as unbounded across batches" do
+      test_pid = self()
+
+      {reader, _calls} =
+        scripted_reader([
+          {:ok, [row("k1"), row("k2")]},
+          {:ok, [row("k3")]}
+        ])
+
+      recording_reader = fn p, i, t, opts ->
+        send(test_pid, {:read_opts, opts})
+        reader.(p, i, t, opts)
+      end
+
+      row_set =
+        MegasPinakas.row_set_from_ranges([
+          %Google.Bigtable.V2.RowRange{
+            start_key: {:start_key_closed, "k1"},
+            end_key: {:end_key_open, ""}
+          }
+        ])
+
+      rows =
+        Streaming.stream_rows("p", "i", "t",
+          rows: row_set,
+          batch_size: 2,
+          read_fun: recording_reader
+        )
+        |> Enum.to_list()
+
+      assert Enum.map(rows, & &1.key) == ["k1", "k2", "k3"]
+      assert_received {:read_opts, _first}
+      assert_received {:read_opts, second}
+      assert [%{start_key: {:start_key_open, "k2"}}] = second[:rows].row_ranges
+    end
+
+    test "paginates 4096-byte row keys using start_key_open without appending NUL" do
+      test_pid = self()
+      max_key = String.duplicate("k", 4096)
+
+      {reader, _calls} =
+        scripted_reader([
+          {:ok, [row(max_key)]},
+          {:ok, []}
+        ])
+
+      recording_reader = fn p, i, t, opts ->
+        send(test_pid, {:read_opts, opts})
+        reader.(p, i, t, opts)
+      end
+
+      rows =
+        Streaming.stream_rows("p", "i", "t", batch_size: 1, read_fun: recording_reader)
+        |> Enum.to_list()
+
+      assert Enum.map(rows, & &1.key) == [max_key]
+      assert_received {:read_opts, _first}
+      assert_received {:read_opts, second}
+
+      assert [%Google.Bigtable.V2.RowRange{start_key: {:start_key_open, ^max_key}, end_key: nil}] =
+               second[:rows].row_ranges
+    end
+
+    test "advances cursor via last_scanned_row_key on retryable error" do
+      test_pid = self()
+
+      {reader, _calls} =
+        scripted_reader([
+          {:error, {:incomplete_read, {:deadline_exceeded, "slow"}}, "scanned#500"},
+          {:ok, [row("scanned#600")]}
+        ])
+
+      recording_reader = fn p, i, t, opts ->
+        send(test_pid, {:read_opts, opts})
+        reader.(p, i, t, opts)
+      end
+
+      rows =
+        Streaming.stream_rows("p", "i", "t", batch_size: 10, read_fun: recording_reader)
+        |> Enum.to_list()
+
+      assert Enum.map(rows, & &1.key) == ["scanned#600"]
+      assert_received {:read_opts, _first}
+      assert_received {:read_opts, retry_opts}
+
+      assert [%Google.Bigtable.V2.RowRange{start_key: {:start_key_open, "scanned#500"}}] =
+               retry_opts[:rows].row_ranges
+    end
+
+    test "persists pruned row_keys across batches and drops :max_rows from read_opts" do
+      test_pid = self()
+
+      {reader, calls} =
+        scripted_reader([
+          {:ok, [row("k1"), row("k2")]},
+          {:ok, [row("k3"), row("k4")]}
+        ])
+
+      recording_reader = fn p, i, t, opts ->
+        send(test_pid, {:read_opts, opts})
+        reader.(p, i, t, opts)
+      end
+
+      rows =
+        Streaming.stream_rows("p", "i", "t",
+          rows: MegasPinakas.row_set(["k4", "k2", "k1", "k3"]),
+          batch_size: 2,
+          max_rows: 1,
+          read_fun: recording_reader
+        )
+        |> Enum.to_list()
+
+      assert Enum.map(rows, & &1.key) == ["k1", "k2", "k3", "k4"]
+      assert calls.() == 2
+
+      assert_received {:read_opts, first}
+      refute Keyword.has_key?(first, :max_rows)
+      assert_received {:read_opts, second}
+      assert second[:rows].row_keys == ["k3", "k4"]
+    end
+
+    test "count_rows/4 and rows_exist?/4 chain cells_per_row_limit(1) then strip_value after caller filter" do
+      test_pid = self()
+      caller_filter = MegasPinakas.Filter.family_filter("cf")
+
+      reader = fn _p, _i, _t, opts ->
+        send(test_pid, {:filter, opts[:filter]})
+        {:ok, [row("k1")]}
+      end
+
+      assert Streaming.count_rows("p", "i", "t", filter: caller_filter, read_fun: reader) == 1
+      assert Streaming.rows_exist?("p", "i", "t", filter: caller_filter, read_fun: reader)
+
+      for _ <- 1..2 do
+        assert_received {:filter,
+                         %Google.Bigtable.V2.RowFilter{
+                           filter:
+                             {:chain,
+                              %Google.Bigtable.V2.RowFilter.Chain{
+                                filters: [
+                                  ^caller_filter,
+                                  %Google.Bigtable.V2.RowFilter{
+                                    filter: {:cells_per_row_limit_filter, 1}
+                                  },
+                                  %Google.Bigtable.V2.RowFilter{
+                                    filter: {:strip_value_transformer, true}
+                                  }
+                                ]
+                              }}
+                         }}
+      end
+    end
+
+    test "does not emit :retry telemetry when advancing past cursor exhausts the row set" do
+      {reader, calls} =
+        scripted_reader([
+          {:error, {:incomplete_read, {:deadline_exceeded, "slow"}}, "k2"}
+        ])
+
+      rows =
+        Streaming.stream_rows("p", "i", "t",
+          rows: MegasPinakas.row_set(["k1", "k2"]),
+          batch_size: 10,
+          read_fun: reader
+        )
+        |> Enum.to_list()
+
+      assert rows == []
+      assert calls.() == 1
+      refute Enum.any?(stream_events(), &(elem(&1, 1) == :retry))
+    end
   end
 
   describe "against the emulator" do

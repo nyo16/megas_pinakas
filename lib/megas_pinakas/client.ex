@@ -49,8 +49,11 @@ defmodule MegasPinakas.Client do
       the server answered with an error.
     * `[:megas_pinakas, :request, :exception]` — measurements `%{duration: native}`,
       metadata `%{pool: atom, kind: :error | :exit | :throw, reason: term,
-      stacktrace: list}`. `reason` is the raw exception struct (or exit/throw
-      value), not a string. Emitted when the operation itself blew up.
+      stacktrace: list}`. `stacktrace` argument lists are scrubbed to integer
+      arities; `reason` is the raw exception struct (or exit/throw value) and is
+      not redacted, so telemetry handlers should avoid logging `reason` verbatim
+      if sensitive data could appear in an exception message. Emitted when the
+      operation itself blew up.
   """
 
   alias MegasPinakas.Response
@@ -128,10 +131,24 @@ defmodule MegasPinakas.Client do
     :telemetry.execute(
       [:megas_pinakas, :request, :exception],
       %{duration: System.monotonic_time() - start_time},
-      Map.merge(metadata, %{kind: kind, reason: reason, stacktrace: stacktrace})
+      Map.merge(metadata, %{
+        kind: kind,
+        reason: reason,
+        stacktrace: scrub_stacktrace(stacktrace)
+      })
     )
 
     {:error, {:execution_error, execution_reason(kind, reason)}}
+  end
+
+  # Replace frame argument lists with their arity so auth headers or request
+  # payloads on frame 0 are never exported to telemetry handlers or loggers.
+  defp scrub_stacktrace(stacktrace) when is_list(stacktrace) do
+    Enum.map(stacktrace, fn
+      {mod, fun, args, meta} when is_list(args) -> {mod, fun, length(args), meta}
+      {fun, args, meta} when is_list(args) -> {fun, length(args), meta}
+      frame -> frame
+    end)
   end
 
   # `rescue` always sees a normalized exception struct, so `:error` carries a

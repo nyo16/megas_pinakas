@@ -17,9 +17,11 @@ defmodule MegasPinakas.Types do
   - `:boolean` - Single byte: <<1>> for true, <<0>> for false
   - `:datetime` - Microseconds since Unix epoch as 64-bit big-endian
   - `:term` - Any Elixir term via `:erlang.term_to_binary/1`. Decoding uses the
-    `:safe` option, which refuses to allocate atoms, so a stored term whose atoms
-    are not already in this node's atom table decodes as
-    `{:error, :unsafe_or_invalid_term}` rather than silently creating them.
+    `:safe` option (refusing to allocate new atoms) and rejects compressed ETF
+    payloads (`<<131, 80, _::binary>>`) to prevent decompression bombs; both
+    return `{:error, :unsafe_or_invalid_term}`. Only use `:term` with trusted
+    data written by your own cluster — `:safe` still permits external funs,
+    pids, ports, and references.
 
   ## Examples
 
@@ -40,6 +42,7 @@ defmodule MegasPinakas.Types do
 
   alias Google.Bigtable.V2.Mutation
   alias MegasPinakas
+  alias MegasPinakas.Filter
 
   # ============================================================================
   # Encoding/Decoding Helpers
@@ -145,6 +148,10 @@ defmodule MegasPinakas.Types do
   end
 
   def decode(:datetime, _), do: {:error, :invalid_datetime_format}
+
+  # Reject compressed ETF payloads (tag 80 / 'P') before calling
+  # :erlang.binary_to_term/2 to prevent decompression bombs.
+  def decode(:term, <<131, 80, _::binary>>), do: {:error, :unsafe_or_invalid_term}
 
   def decode(:term, value) when is_binary(value) do
     {:ok, :erlang.binary_to_term(value, [:safe])}
@@ -552,35 +559,39 @@ defmodule MegasPinakas.Types do
   """
   @spec write_cells(String.t(), String.t(), String.t(), String.t(), list(), keyword()) ::
           {:ok, term()} | {:error, term()}
+  @supported_types [:binary, :string, :json, :integer, :float, :boolean, :datetime, :term]
+
   def write_cells(project, instance, table, row_key, cells, opts \\ []) when is_list(cells) do
-    mutations =
-      Enum.map(cells, fn
-        {:binary, family, qualifier, value} ->
-          MegasPinakas.set_cell(family, qualifier, value, opts)
-
-        {:string, family, qualifier, value} ->
-          MegasPinakas.set_cell(family, qualifier, value, opts)
-
-        {:json, family, qualifier, value} ->
-          set_json(family, qualifier, value, opts)
-
-        {:integer, family, qualifier, value} ->
-          set_integer(family, qualifier, value, opts)
-
-        {:float, family, qualifier, value} ->
-          set_float(family, qualifier, value, opts)
-
-        {:boolean, family, qualifier, value} ->
-          set_boolean(family, qualifier, value, opts)
-
-        {:datetime, family, qualifier, value} ->
-          set_datetime(family, qualifier, value, opts)
-
-        {:term, family, qualifier, value} ->
-          set_term(family, qualifier, value, opts)
-      end)
-
+    mutations = Enum.map(cells, &build_cell_mutation!(&1, opts))
     MegasPinakas.mutate_row(project, instance, table, row_key, mutations, opts)
+  end
+
+  defp build_cell_mutation!({type, family, qualifier, value}, opts)
+       when type in @supported_types and is_binary(family) and is_binary(qualifier) do
+    encoded = encode_checked!(type, value)
+    MegasPinakas.set_cell(family, qualifier, encoded, opts)
+  end
+
+  defp build_cell_mutation!(spec, _opts) do
+    raise ArgumentError,
+          "invalid cell spec #{inspect(spec)}; expected {type, family, qualifier, value} " <>
+            "with type in #{inspect(@supported_types)} and binary family/qualifier"
+  end
+
+  defp encode_checked!(:binary, value) when is_binary(value), do: encode(:binary, value)
+  defp encode_checked!(:string, value) when is_binary(value), do: encode(:string, value)
+
+  defp encode_checked!(:json, value) when is_map(value) or is_list(value),
+    do: encode(:json, value)
+
+  defp encode_checked!(:integer, value) when is_integer(value), do: encode(:integer, value)
+  defp encode_checked!(:float, value) when is_float(value), do: encode(:float, value)
+  defp encode_checked!(:boolean, value) when is_boolean(value), do: encode(:boolean, value)
+  defp encode_checked!(:datetime, %DateTime{} = value), do: encode(:datetime, value)
+  defp encode_checked!(:term, value), do: encode(:term, value)
+
+  defp encode_checked!(type, value) do
+    raise ArgumentError, "invalid value #{inspect(value)} for type #{inspect(type)}"
   end
 
   @doc """
@@ -613,8 +624,27 @@ defmodule MegasPinakas.Types do
   """
   @spec read_cells(String.t(), String.t(), String.t(), String.t(), list(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def read_cells(project, instance, table, row_key, cells, opts \\ []) when is_list(cells) do
-    case MegasPinakas.read_row(project, instance, table, row_key, opts) do
+  def read_cells(project, instance, table, row_key, cells, opts \\ [])
+
+  def read_cells(_project, _instance, _table, _row_key, [], _opts), do: {:ok, %{}}
+
+  def read_cells(project, instance, table, row_key, cells, opts) when is_list(cells) do
+    validate_read_specs!(cells)
+
+    column_filters =
+      cells
+      |> Enum.uniq_by(fn {_type, family, qualifier} -> {family, qualifier} end)
+      |> Enum.map(fn {_type, family, qualifier} -> Filter.column_filter(family, qualifier) end)
+
+    selector =
+      case column_filters do
+        [single] -> single
+        many -> Filter.interleave_filters(many)
+      end
+
+    read_opts = attach_cell_filter(opts, selector)
+
+    case MegasPinakas.read_row(project, instance, table, row_key, read_opts) do
       {:ok, row} -> decode_cells(row, cells)
       {:error, reason} -> {:error, reason}
     end
@@ -623,6 +653,31 @@ defmodule MegasPinakas.Types do
   # ============================================================================
   # Private Helpers
   # ============================================================================
+
+  defp validate_read_specs!(cells) do
+    Enum.each(cells, fn
+      {type, family, qualifier}
+      when type in @supported_types and is_binary(family) and is_binary(qualifier) ->
+        :ok
+
+      other ->
+        raise ArgumentError,
+              "invalid cell spec #{inspect(other)}; expected {type, family, qualifier} " <>
+                "with type in #{inspect(@supported_types)} and binary family/qualifier"
+    end)
+  end
+
+  defp attach_cell_filter(opts, selector) do
+    latest = Filter.cells_per_column_limit_filter(1)
+
+    filters =
+      case Keyword.get(opts, :filter) do
+        nil -> [selector, latest]
+        caller_filter -> [selector, caller_filter, latest]
+      end
+
+    Keyword.put(opts, :filter, Filter.chain_filters(filters))
+  end
 
   # `row` may be nil (missing row); `get_cell/3` returns nil for that too, so
   # both absent shapes collapse into the same keyed-nil result.
@@ -641,7 +696,9 @@ defmodule MegasPinakas.Types do
   defp decode_cell(type, raw_value), do: decode(type, raw_value)
 
   defp read_cell_as(project, instance, table, row_key, family, qualifier, type, opts) do
-    case MegasPinakas.read_row(project, instance, table, row_key, opts) do
+    read_opts = attach_cell_filter(opts, Filter.column_filter(family, qualifier))
+
+    case MegasPinakas.read_row(project, instance, table, row_key, read_opts) do
       {:ok, nil} ->
         {:ok, nil}
 

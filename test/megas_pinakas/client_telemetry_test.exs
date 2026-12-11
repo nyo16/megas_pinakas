@@ -85,19 +85,37 @@ defmodule MegasPinakas.ClientTelemetryTest do
       """
     end
 
-    test "the :exception event carries kind, the raw exception, and a stacktrace" do
-      operation = fn _channel -> raise ArgumentError, "consumption exploded" end
+    test "the :exception event carries kind, the raw exception, and a scrubbed stacktrace" do
+      secret_arg = "Bearer super-secret-token"
 
-      Client.execute(operation)
+      # Named FunctionClauseError puts `[secret_arg]` on frame 0 before scrubbing.
+      Client.execute(fn _channel -> require_integer(secret_arg) end)
 
       assert [{:exception, measurements, metadata}] =
                collect_events() |> Enum.filter(&(elem(&1, 0) == :exception))
 
       assert is_integer(measurements.duration)
       assert metadata.kind == :error
-      assert %ArgumentError{message: "consumption exploded"} = metadata.reason
+      assert %FunctionClauseError{} = metadata.reason
       assert is_list(metadata.stacktrace) and metadata.stacktrace != []
       assert metadata.pool == Client.default_pool()
+      refute inspect(metadata.stacktrace) =~ secret_arg
+      assert [{__MODULE__, :require_integer, 1, _} | _] = metadata.stacktrace
+
+      # Anonymous-function FunctionClauseError puts `{fun, [secret_arg], meta}` on frame 0.
+      anon = fn x when is_integer(x) -> x end
+      Client.execute(fn _channel -> anon.(secret_arg) end)
+
+      assert [{:exception, _measurements, anon_meta}] =
+               collect_events() |> Enum.filter(&(elem(&1, 0) == :exception))
+
+      assert %FunctionClauseError{} = anon_meta.reason
+      refute inspect(anon_meta.stacktrace) =~ secret_arg
+
+      assert Enum.all?(anon_meta.stacktrace, fn frame ->
+               arity = elem(frame, tuple_size(frame) - 2)
+               is_integer(arity)
+             end)
     end
 
     test "an operation that exits is contained and reported with kind: :exit" do
@@ -181,14 +199,24 @@ defmodule MegasPinakas.ClientTelemetryTest do
     end
 
     test "an auth failure is a :stop with result {:error, :auth_error}" do
-      goth = Application.fetch_env(:megas_pinakas, :goth)
-      emulator = Application.fetch_env(:megas_pinakas, :emulator)
-      fallback = Application.fetch_env(:megas_pinakas, :allow_gcloud_auth_fallback)
+      saved =
+        for key <- [
+              :goth,
+              :emulator,
+              :allow_gcloud_auth_fallback,
+              :token_source,
+              GrpcConnectionPool
+            ] do
+          {key, Application.fetch_env(:megas_pinakas, key)}
+        end
+
       env_host = System.get_env("BIGTABLE_EMULATOR_HOST")
 
       Application.put_env(:megas_pinakas, :goth, :no_such_goth_process)
       Application.put_env(:megas_pinakas, :allow_gcloud_auth_fallback, false)
       Application.delete_env(:megas_pinakas, :emulator)
+      Application.delete_env(:megas_pinakas, :token_source)
+      Application.delete_env(:megas_pinakas, GrpcConnectionPool)
       System.delete_env("BIGTABLE_EMULATOR_HOST")
       Cache.invalidate()
 
@@ -202,11 +230,7 @@ defmodule MegasPinakas.ClientTelemetryTest do
         assert [{:stop, _measurements, %{result: {:error, :auth_error}}}] =
                  Enum.filter(events, &(elem(&1, 0) == :stop))
       after
-        for {key, original} <- [
-              goth: goth,
-              emulator: emulator,
-              allow_gcloud_auth_fallback: fallback
-            ] do
+        for {key, original} <- saved do
           case original do
             {:ok, value} -> Application.put_env(:megas_pinakas, key, value)
             :error -> Application.delete_env(:megas_pinakas, key)
@@ -218,6 +242,8 @@ defmodule MegasPinakas.ClientTelemetryTest do
       end
     end
   end
+
+  defp require_integer(x) when is_integer(x), do: x
 
   describe "read_rows/4 stream failures" do
     test "an assembly error surfaces as an error tuple, not {:ok, partial}" do

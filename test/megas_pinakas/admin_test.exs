@@ -1,7 +1,19 @@
 defmodule MegasPinakas.AdminTest do
   use ExUnit.Case, async: true
 
-  alias Google.Bigtable.Admin.V2.{ColumnFamily, GcRule, ModifyColumnFamiliesRequest, Table}
+  alias Google.Bigtable.Admin.V2.{
+    Backup,
+    ColumnFamily,
+    CreateBackupRequest,
+    DeleteBackupRequest,
+    GcRule,
+    GetBackupRequest,
+    ListBackupsRequest,
+    ModifyColumnFamiliesRequest,
+    RestoreTableRequest,
+    Table
+  }
+
   alias Google.Longrunning.Operation
   alias MegasPinakas.Admin
   alias MegasPinakas.Test.Emulator
@@ -296,21 +308,169 @@ defmodule MegasPinakas.AdminTest do
         Admin.wait_operation("operations/x", timeout: -1)
       end
     end
+
+    test "bounds per-poll timeout to remaining deadline and retries :unavailable" do
+      test_pid = self()
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      get_fun = fn name, remaining ->
+        send(test_pid, {:poll, name, remaining})
+        n = Agent.get_and_update(counter, &{&1, &1 + 1})
+
+        case n do
+          0 -> {:error, {:unavailable, "transient"}}
+          _ -> {:ok, %Operation{name: name, done: true}}
+        end
+      end
+
+      assert {:ok, %Operation{name: "operations/retry-1", done: true}} =
+               Admin.wait_operation("operations/retry-1",
+                 get_fun: get_fun,
+                 poll_interval: 1,
+                 timeout: 500
+               )
+
+      assert_received {:poll, "operations/retry-1", rem1}
+      assert_received {:poll, "operations/retry-1", rem2}
+      assert rem1 > 0 and rem1 <= 500
+      assert rem2 > 0 and rem2 <= rem1
+    end
+
+    test "normalizes :deadline_exceeded to {:error, :timeout} once deadline has elapsed" do
+      get_fun = fn _name, remaining ->
+        Process.sleep(remaining + 2)
+        {:error, {:deadline_exceeded, "deadline exceeded"}}
+      end
+
+      assert Admin.wait_operation("operations/timeout-1",
+               get_fun: get_fun,
+               poll_interval: 1,
+               timeout: 10
+             ) == {:error, :timeout}
+    end
+  end
+
+  describe "GC rule and table creation validation" do
+    test "max_versions_gc_rule/1 and max_age_gc_rule/1 reject non-positive values" do
+      for bad <- [0, -1, "1"] do
+        assert_raise FunctionClauseError, fn -> Admin.max_versions_gc_rule(bad) end
+        assert_raise FunctionClauseError, fn -> Admin.max_age_gc_rule(bad) end
+      end
+    end
+
+    test "create_table/4 rejects invalid table_id and struct :column_families before RPC" do
+      for bad <- ["", ".", "..", "-", "a/b"] do
+        assert_raise ArgumentError, fn -> Admin.create_table("p", "i", bad) end
+      end
+
+      assert_raise ArgumentError, ~r/:column_families must be a map/, fn ->
+        Admin.create_table("p", "i", "t", column_families: ~D[2026-01-01])
+      end
+    end
+  end
+
+  describe "get_operation/2 name validation" do
+    test "rejects empty, malformed, wildcard, and path-traversal operation names" do
+      for bad <- [
+            "",
+            "operations/",
+            "operations/-",
+            "projects/-/operations/1",
+            "operations/a//b",
+            "operations/../x",
+            "operations/a\0b",
+            "projects/p/tables/t",
+            "foo/bar"
+          ] do
+        assert_raise ArgumentError, ~r/invalid operation name/, fn ->
+          Admin.get_operation(bad)
+        end
+      end
+    end
+  end
+
+  describe "backup and restore request builders" do
+    test "create_backup_request/6 builds request and requires :expire_time" do
+      ts = %Google.Protobuf.Timestamp{seconds: 1_900_000_000, nanos: 0}
+
+      assert %CreateBackupRequest{
+               parent: "projects/p/instances/i/clusters/c",
+               backup_id: "b1",
+               backup: %Backup{
+                 source_table: "projects/p/instances/i/tables/t1",
+                 expire_time: ^ts
+               }
+             } = Admin.create_backup_request("p", "i", "c", "b1", "t1", expire_time: ts)
+
+      assert_raise ArgumentError, ~r/requires :expire_time/, fn ->
+        Admin.create_backup_request("p", "i", "c", "b1", "t1", [])
+      end
+    end
+
+    test "get_backup_request/4 and delete_backup_request/4 build resource names" do
+      assert %GetBackupRequest{name: "projects/p/instances/i/clusters/c/backups/b1"} =
+               Admin.get_backup_request("p", "i", "c", "b1")
+
+      assert %DeleteBackupRequest{name: "projects/p/instances/i/clusters/c/backups/b1"} =
+               Admin.delete_backup_request("p", "i", "c", "b1")
+    end
+
+    test "list_backups_request/4 supports single cluster and :all wildcard, rejecting '-'" do
+      assert %ListBackupsRequest{
+               parent: "projects/p/instances/i/clusters/c",
+               filter: "state:READY",
+               order_by: "expire_time",
+               page_size: 10,
+               page_token: "tok"
+             } =
+               Admin.list_backups_request("p", "i", "c",
+                 filter: "state:READY",
+                 order_by: "expire_time",
+                 page_size: 10,
+                 page_token: "tok"
+               )
+
+      assert %ListBackupsRequest{parent: "projects/p/instances/i/clusters/-"} =
+               Admin.list_backups_request("p", "i", :all)
+
+      assert_raise ArgumentError, fn ->
+        Admin.list_backups_request("p", "i", "-")
+      end
+    end
+
+    test "restore_table_request/5 builds parent, table_id, and backup source" do
+      assert %RestoreTableRequest{
+               parent: "projects/p/instances/i",
+               table_id: "restored",
+               source: {:backup, "projects/p/instances/i/clusters/c/backups/b1"}
+             } = Admin.restore_table_request("p", "i", "restored", "c", "b1")
+    end
+  end
+end
+
+defmodule MegasPinakas.AdminEmulatorTest do
+  use ExUnit.Case, async: false
+
+  alias Google.Bigtable.Admin.V2.{ColumnFamily, Table}
+  alias MegasPinakas.Admin
+  alias MegasPinakas.Test.Emulator
+
+  @moduletag :emulator
+
+  @project Emulator.project()
+  @instance Emulator.instance()
+
+  @gc_table "admin_gc_rules"
+  @list_table "admin_list_tables"
+  @modify_table "admin_modify_families"
+  @drop_table "admin_drop_row_range"
+
+  setup do
+    Emulator.await_pool!()
+    :ok
   end
 
   describe "against the emulator" do
-    @describetag :emulator
-
-    @gc_table "admin_gc_rules"
-    @list_table "admin_list_tables"
-    @modify_table "admin_modify_families"
-    @drop_table "admin_drop_row_range"
-
-    setup do
-      Emulator.await_pool!()
-      :ok
-    end
-
     test "create_table/4 persists GC rules visible through get_table/4" do
       _ = Admin.delete_table(@project, @instance, @gc_table)
 

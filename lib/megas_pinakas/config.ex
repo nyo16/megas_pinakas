@@ -23,7 +23,7 @@ defmodule MegasPinakas.Config do
   """
   @spec instance_path(String.t(), String.t()) :: String.t()
   def instance_path(project_id, instance_id) do
-    "projects/#{project_id}/instances/#{instance_id}"
+    "#{project_path(project_id)}/instances/#{validate_segment!(instance_id, :instance_id)}"
   end
 
   @doc """
@@ -36,7 +36,7 @@ defmodule MegasPinakas.Config do
   """
   @spec table_path(String.t(), String.t(), String.t()) :: String.t()
   def table_path(project_id, instance_id, table_id) do
-    "#{instance_path(project_id, instance_id)}/tables/#{table_id}"
+    "#{instance_path(project_id, instance_id)}/tables/#{validate_segment!(table_id, :table_id)}"
   end
 
   @doc """
@@ -49,7 +49,7 @@ defmodule MegasPinakas.Config do
   """
   @spec cluster_path(String.t(), String.t(), String.t()) :: String.t()
   def cluster_path(project_id, instance_id, cluster_id) do
-    "#{instance_path(project_id, instance_id)}/clusters/#{cluster_id}"
+    "#{instance_path(project_id, instance_id)}/clusters/#{validate_segment!(cluster_id, :cluster_id)}"
   end
 
   @doc """
@@ -62,7 +62,7 @@ defmodule MegasPinakas.Config do
   """
   @spec backup_path(String.t(), String.t(), String.t(), String.t()) :: String.t()
   def backup_path(project_id, instance_id, cluster_id, backup_id) do
-    "#{cluster_path(project_id, instance_id, cluster_id)}/backups/#{backup_id}"
+    "#{cluster_path(project_id, instance_id, cluster_id)}/backups/#{validate_segment!(backup_id, :backup_id)}"
   end
 
   @doc """
@@ -75,7 +75,7 @@ defmodule MegasPinakas.Config do
   """
   @spec app_profile_path(String.t(), String.t(), String.t()) :: String.t()
   def app_profile_path(project_id, instance_id, app_profile_id) do
-    "#{instance_path(project_id, instance_id)}/appProfiles/#{app_profile_id}"
+    "#{instance_path(project_id, instance_id)}/appProfiles/#{validate_segment!(app_profile_id, :app_profile_id)}"
   end
 
   @doc """
@@ -88,7 +88,7 @@ defmodule MegasPinakas.Config do
   """
   @spec project_path(String.t()) :: String.t()
   def project_path(project_id) do
-    "projects/#{project_id}"
+    "projects/#{validate_segment!(project_id, :project_id)}"
   end
 
   @doc """
@@ -101,8 +101,37 @@ defmodule MegasPinakas.Config do
   """
   @spec location_path(String.t(), String.t()) :: String.t()
   def location_path(project_id, location) do
-    "#{project_path(project_id)}/locations/#{location}"
+    "#{project_path(project_id)}/locations/#{validate_segment!(location, :location)}"
   end
+
+  @doc false
+  @spec validate_segment!(term(), atom()) :: String.t()
+  def validate_segment!(value, name) when is_binary(value) do
+    cond do
+      value == "" ->
+        raise ArgumentError, "#{name} must be a non-empty string"
+
+      value in [".", "..", "-"] ->
+        raise ArgumentError, "#{name} cannot be #{inspect(value)}"
+
+      String.contains?(value, "/") ->
+        raise ArgumentError, "#{name} cannot contain '/': #{inspect(value)}"
+
+      contains_control_byte?(value) ->
+        raise ArgumentError, "#{name} cannot contain control characters: #{inspect(value)}"
+
+      true ->
+        value
+    end
+  end
+
+  def validate_segment!(value, name) do
+    raise ArgumentError, "#{name} must be a non-empty string, got: #{inspect(value)}"
+  end
+
+  defp contains_control_byte?(<<>>), do: false
+  defp contains_control_byte?(<<b, _::binary>>) when b < 0x20 or b == 0x7F, do: true
+  defp contains_control_byte?(<<_, rest::binary>>), do: contains_control_byte?(rest)
 
   # Environment Detection
 
@@ -116,7 +145,16 @@ defmodule MegasPinakas.Config do
   """
   @spec emulator?() :: boolean()
   def emulator? do
-    emulator_endpoint() != nil or configured_local_endpoint() != nil
+    cond do
+      env_emulator_endpoint() != nil ->
+        true
+
+      Application.get_env(:megas_pinakas, GrpcConnectionPool) != nil ->
+        configured_local_endpoint() != nil
+
+      true ->
+        emulator_config() != nil
+    end
   end
 
   @doc """
@@ -143,7 +181,7 @@ defmodule MegasPinakas.Config do
   """
   @spec emulator_endpoint() :: {String.t(), :inet.port_number()} | nil
   def emulator_endpoint do
-    case System.get_env("BIGTABLE_EMULATOR_HOST") do
+    case env_emulator_endpoint() do
       nil ->
         case emulator_config() do
           nil ->
@@ -155,8 +193,15 @@ defmodule MegasPinakas.Config do
             {host, port}
         end
 
-      value ->
-        parse_host_port!(value)
+      endpoint ->
+        endpoint
+    end
+  end
+
+  defp env_emulator_endpoint do
+    case System.get_env("BIGTABLE_EMULATOR_HOST") do
+      nil -> nil
+      value -> parse_host_port!(value)
     end
   end
 
@@ -239,16 +284,17 @@ defmodule MegasPinakas.Config do
   """
   @spec build_pool_config() :: GrpcConnectionPool.Config.t()
   def build_pool_config do
-    if Application.get_env(:megas_pinakas, GrpcConnectionPool) == nil do
-      build_endpoint_config(@production_host, MegasPinakas.ConnectionPool)
-    else
-      case GrpcConnectionPool.Config.from_env(:megas_pinakas) do
-        {:ok, %{pool: pool} = config} ->
-          %{config | pool: %{pool | name: MegasPinakas.ConnectionPool}}
+    case env_emulator_endpoint() do
+      {host, port} ->
+        build_local_config(host, port, MegasPinakas.ConnectionPool)
 
-        {:error, message} ->
-          raise ArgumentError, "invalid :megas_pinakas GrpcConnectionPool config: #{message}"
-      end
+      nil ->
+        if Application.get_env(:megas_pinakas, GrpcConnectionPool) == nil do
+          build_endpoint_config(@production_host, MegasPinakas.ConnectionPool)
+        else
+          config = load_custom_pool_config!()
+          %{config | pool: %{config.pool | name: MegasPinakas.ConnectionPool}}
+        end
     end
   end
 
@@ -260,11 +306,93 @@ defmodule MegasPinakas.Config do
   admin RPCs with `UNIMPLEMENTED`. The emulator serves both on one port, so in
   emulator mode (including a `type: :local` `GrpcConnectionPool` endpoint) this
   is the same endpoint as `build_pool_config/0`.
+
+  When `config :megas_pinakas, GrpcConnectionPool, ...` is configured for a
+  non-local endpoint (and `BIGTABLE_EMULATOR_HOST` is not set), the Admin pool
+  inherits its TLS, connection, interceptor, and pool settings, overriding only
+  `endpoint.host` (`#{@admin_host}`) and `pool.name`
+  (`MegasPinakas.AdminConnectionPool`).
   """
   @spec build_admin_pool_config() :: GrpcConnectionPool.Config.t()
   def build_admin_pool_config do
-    build_endpoint_config(@admin_host, MegasPinakas.AdminConnectionPool)
+    case env_emulator_endpoint() do
+      {host, port} ->
+        build_local_config(host, port, MegasPinakas.AdminConnectionPool)
+
+      nil ->
+        build_admin_pool_config_from_app_env()
+    end
   end
+
+  defp build_admin_pool_config_from_app_env do
+    if Application.get_env(:megas_pinakas, GrpcConnectionPool) == nil do
+      build_endpoint_config(@admin_host, MegasPinakas.AdminConnectionPool)
+    else
+      config = load_custom_pool_config!()
+      endpoint = admin_endpoint_for(config.endpoint)
+
+      %{
+        config
+        | endpoint: endpoint,
+          pool: %{config.pool | name: MegasPinakas.AdminConnectionPool}
+      }
+    end
+  end
+
+  defp admin_endpoint_for(%{type: :local} = endpoint), do: endpoint
+  defp admin_endpoint_for(endpoint), do: %{endpoint | host: @admin_host}
+
+  defp load_custom_pool_config! do
+    case GrpcConnectionPool.Config.from_env(:megas_pinakas) do
+      {:ok, config} ->
+        enforce_tls!(config.endpoint)
+        config
+
+      {:error, message} ->
+        raise ArgumentError, "invalid :megas_pinakas GrpcConnectionPool config: #{message}"
+    end
+  end
+
+  defp enforce_tls!(%{type: :local}), do: :ok
+
+  # Mirrors GrpcConnectionPool.Config.build_connection_opts/2 precedence:
+  # truthy :credentials shadows :ssl, so we validate whichever field will
+  # actually be used and reject non-Credential values (like `credentials: false`
+  # or `[]`) as well as `verify: :verify_none`.
+  defp enforce_tls!(%{credentials: %GRPC.Credential{ssl: cred_ssl}}) do
+    unless valid_ssl_opts?(cred_ssl) do
+      raise ArgumentError,
+            "non-local GrpcConnectionPool endpoint requires verified TLS in :credentials " <>
+              "(non-empty :ssl without verify: :verify_none), or use type: :local for " <>
+              "plaintext emulator connections"
+    end
+
+    :ok
+  end
+
+  defp enforce_tls!(%{credentials: nil, ssl: ssl}) do
+    unless valid_ssl_opts?(ssl) do
+      raise ArgumentError,
+            "non-local GrpcConnectionPool endpoint requires verified TLS: set non-empty :ssl " <>
+              "(e.g. GrpcConnectionPool.Config.default_production_ssl(), without " <>
+              "verify: :verify_none) or :credentials, or use type: :local for plaintext " <>
+              "emulator connections"
+    end
+
+    :ok
+  end
+
+  defp enforce_tls!(%{credentials: other}) do
+    raise ArgumentError,
+          "non-local GrpcConnectionPool endpoint :credentials must be a %GRPC.Credential{} " <>
+            "with verified TLS or nil, got: #{inspect(other)}"
+  end
+
+  defp valid_ssl_opts?(ssl) when is_list(ssl) and ssl != [] do
+    Keyword.keyword?(ssl) and Keyword.get(ssl, :verify) != :verify_none
+  end
+
+  defp valid_ssl_opts?(_), do: false
 
   defp build_endpoint_config(production_host, pool_name) do
     pool_size = Application.get_env(:megas_pinakas, :default_pool_size, @default_pool_size)
@@ -282,16 +410,22 @@ defmodule MegasPinakas.Config do
         config
 
       {host, port} ->
-        {:ok, config} =
-          GrpcConnectionPool.Config.local(
-            host: host,
-            port: port,
-            pool_name: pool_name,
-            pool_size: pool_size
-          )
-
-        config
+        build_local_config(host, port, pool_name)
     end
+  end
+
+  defp build_local_config(host, port, pool_name) do
+    pool_size = Application.get_env(:megas_pinakas, :default_pool_size, @default_pool_size)
+
+    {:ok, config} =
+      GrpcConnectionPool.Config.local(
+        host: host,
+        port: port,
+        pool_name: pool_name,
+        pool_size: pool_size
+      )
+
+    config
   end
 
   @doc """

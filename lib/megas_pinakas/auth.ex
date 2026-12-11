@@ -48,9 +48,9 @@ defmodule MegasPinakas.Auth do
 
       config :megas_pinakas, :goth, MyApp.Goth
 
-  If `:goth` is configured but the library is not compiled in, token fetches
-  fail with `{:error, :goth_not_available}` rather than silently falling back
-  to the gcloud CLI.
+  If `:goth` is configured, token fetches fail closed (`{:error, :goth_not_available}`
+  if the library is not compiled in, or `{:error, {:goth_error, reason}}` if Goth
+  fails) rather than silently falling back to the gcloud CLI.
 
   ## The gcloud CLI fallback
 
@@ -89,13 +89,19 @@ defmodule MegasPinakas.Auth do
   When running against the emulator, returns only `:timeout` (no auth required).
   Otherwise attaches a cached OAuth token as gRPC metadata.
 
+  ## Options
+
+    * `:timeout` - Per-call gRPC timeout in milliseconds (positive integer;
+      defaults to `MegasPinakas.Config.default_timeout/0`). Raises
+      `ArgumentError` if not a positive integer or `nil`.
+
   Raises `MegasPinakas.AuthError` when no token can be obtained. This is the
   intended way for an operation closure to abort before the RPC is sent;
   `MegasPinakas.Client.execute/2` converts it to `{:error, {:auth_error, reason}}`.
   """
-  @spec request_opts() :: keyword()
-  def request_opts do
-    timeout = Config.default_timeout()
+  @spec request_opts(keyword()) :: keyword()
+  def request_opts(opts \\ []) when is_list(opts) do
+    timeout = validate_timeout!(opts) || Config.default_timeout()
 
     if Config.emulator?() do
       [timeout: timeout]
@@ -104,6 +110,21 @@ defmodule MegasPinakas.Auth do
         {:ok, token} -> [metadata: %{"authorization" => token}, timeout: timeout]
         {:error, reason} -> raise MegasPinakas.AuthError, reason: reason
       end
+    end
+  end
+
+  @doc false
+  @spec validate_timeout!(keyword()) :: pos_integer() | nil
+  def validate_timeout!(opts) when is_list(opts) do
+    case Keyword.get(opts, :timeout) do
+      nil ->
+        nil
+
+      timeout when is_integer(timeout) and timeout > 0 ->
+        timeout
+
+      other ->
+        raise ArgumentError, ":timeout must be a positive integer, got: #{inspect(other)}"
     end
   end
 
@@ -176,8 +197,15 @@ defmodule MegasPinakas.Auth do
   @spec gcloud_fallback_allowed?() :: boolean()
   def gcloud_fallback_allowed? do
     case Application.fetch_env(:megas_pinakas, :allow_gcloud_auth_fallback) do
-      {:ok, allowed?} -> allowed?
-      :error -> @gcloud_fallback_default
+      {:ok, allowed?} when is_boolean(allowed?) ->
+        allowed?
+
+      {:ok, other} ->
+        raise ArgumentError,
+              ":allow_gcloud_auth_fallback must be a boolean, got: #{inspect(other)}"
+
+      :error ->
+        @gcloud_fallback_default
     end
   end
 
@@ -185,26 +213,26 @@ defmodule MegasPinakas.Auth do
   # Token sources
   # ==========================================================================
 
-  defp goth_token(goth_name) do
-    if Code.ensure_loaded?(Goth) do
-      fetch_goth_token(goth_name)
+  defp goth_token(goth_name), do: fetch_goth_token_from(Goth, goth_name)
+
+  @doc false
+  @spec fetch_goth_token_from(module(), term()) ::
+          {:ok, %{token: String.t(), expires_at: non_neg_integer()}} | {:error, term()}
+  def fetch_goth_token_from(goth_mod, goth_name) do
+    if Code.ensure_loaded?(goth_mod) do
+      fetch_goth_token(goth_mod, goth_name)
     else
       {:error, :goth_not_available}
     end
   end
 
-  defp fetch_goth_token(goth_name) do
-    case Goth.fetch(goth_name) do
+  defp fetch_goth_token(goth_mod, goth_name) do
+    case goth_mod.fetch(goth_name) do
       {:ok, %{token: token, type: type} = goth_token} ->
         {:ok, %{token: "#{type} #{token}", expires_at: goth_expires_at(goth_token)}}
 
       {:error, reason} ->
-        # Fall back where permitted, but keep the Goth error if that also fails
-        # — it is the more actionable of the two.
-        case gcloud_token() do
-          {:ok, result} -> {:ok, result}
-          {:error, _} -> {:error, {:goth_error, reason}}
-        end
+        {:error, {:goth_error, reason}}
     end
   catch
     # `Goth.fetch/1` is a GenServer.call; a misnamed or not-yet-started Goth
@@ -233,44 +261,131 @@ defmodule MegasPinakas.Auth do
     end
   end
 
-  # Runs under a Task so a hung gcloud cannot block the token cache forever.
-  # `gcloud_cmd/0` is total (never raises), so the linked task cannot crash the
-  # caller; `Task.shutdown/2` reaps it on timeout.
-  defp run_gcloud do
-    task = Task.async(&gcloud_cmd/0)
+  @gcloud_args ["auth", "application-default", "print-access-token"]
 
-    case Task.yield(task, @gcloud_timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, reason} -> {:error, {:gcloud_error, reason}}
-      nil -> {:error, :gcloud_timeout}
+  defp run_gcloud do
+    case System.find_executable("gcloud") do
+      nil -> {:error, {:gcloud_not_found, "gcloud executable not found in PATH"}}
+      executable -> run_gcloud_port(executable, @gcloud_args, @gcloud_timeout)
     end
   end
 
-  defp gcloud_cmd do
-    # stderr is left alone: gcloud prints update nags and warnings there, and
-    # merging them into stdout used to corrupt the token. Only the last
-    # non-empty stdout line is the token.
-    case System.cmd("gcloud", ["auth", "application-default", "print-access-token"],
-           env: [{"CLOUDSDK_CORE_DISABLE_PROMPTS", "1"}]
-         ) do
-      {output, 0} ->
-        case last_non_empty_line(output) do
-          nil ->
-            {:error, {:gcloud_error, :empty_output}}
+  @doc false
+  # Runs an external command via an Erlang Port so timeout cleanup can kill the
+  # OS process (`os_pid`) instead of leaking a hung child. stderr is intentionally
+  # NOT merged into stdout so gcloud warnings cannot corrupt the token.
+  @spec run_gcloud_port(String.t(), [String.t()], pos_integer()) ::
+          {:ok, %{token: String.t(), expires_at: non_neg_integer()}} | {:error, term()}
+  def run_gcloud_port(executable, args, timeout) do
+    port =
+      Port.open({:spawn_executable, executable}, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :hide,
+        args: args,
+        env: [{~c"CLOUDSDK_CORE_DISABLE_PROMPTS", ~c"1"}]
+      ])
 
-          token ->
-            {:ok, %{token: "Bearer #{token}", expires_at: now() + @gcloud_assumed_ttl_seconds}}
-        end
+    os_pid =
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} -> pid
+        _ -> nil
+      end
 
-      {_output, status} ->
-        {:error, {:gcloud_error, {:exit_status, status}}}
-    end
+    deadline = System.monotonic_time(:millisecond) + timeout
+    collect_port_output(port, os_pid, deadline, [])
   rescue
     e in ErlangError ->
       {:error, {:gcloud_not_found, Exception.message(e)}}
 
     e ->
       {:error, {:gcloud_error, Exception.message(e)}}
+  end
+
+  defp collect_port_output(port, os_pid, deadline, acc) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      terminate_port(port, os_pid)
+      {:error, :gcloud_timeout}
+    else
+      receive do
+        {^port, {:data, chunk}} ->
+          collect_port_output(port, os_pid, deadline, [chunk | acc])
+
+        {^port, {:exit_status, 0}} ->
+          parse_gcloud_output(acc)
+
+        {^port, {:exit_status, status}} ->
+          {:error, {:gcloud_error, {:exit_status, status}}}
+      after
+        remaining ->
+          terminate_port(port, os_pid)
+          {:error, :gcloud_timeout}
+      end
+    end
+  end
+
+  defp parse_gcloud_output(acc) do
+    output = acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+    case last_non_empty_line(output) do
+      nil ->
+        {:error, {:gcloud_error, :empty_output}}
+
+      token ->
+        {:ok, %{token: "Bearer #{token}", expires_at: now() + @gcloud_assumed_ttl_seconds}}
+    end
+  end
+
+  # Kill the OS child BEFORE closing the port so the BEAM cannot reap it and
+  # let the OS recycle `os_pid` before `kill -KILL` runs.
+  defp terminate_port(port, os_pid) do
+    if port_alive?(port) and is_integer(os_pid) do
+      kill_os_pid(os_pid)
+    end
+
+    try do
+      Port.close(port)
+    catch
+      :error, :badarg -> :ok
+    end
+
+    flush_port(port)
+  end
+
+  defp port_alive?(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, _} -> not exit_status_queued?(port)
+      _ -> false
+    end
+  end
+
+  defp exit_status_queued?(port) do
+    receive do
+      {^port, {:exit_status, _}} -> true
+    after
+      0 -> false
+    end
+  end
+
+  defp kill_os_pid(os_pid) do
+    if kill = System.find_executable("kill") do
+      try do
+        System.cmd(kill, ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+      rescue
+        _ -> :ok
+      end
+    end
+  end
+
+  defp flush_port(port) do
+    receive do
+      {^port, _} -> flush_port(port)
+    after
+      0 -> :ok
+    end
   end
 
   defp last_non_empty_line(output) do

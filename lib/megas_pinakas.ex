@@ -15,10 +15,9 @@ defmodule MegasPinakas do
         host: "localhost",
         port: 8086
 
-      # For production
-      config :megas_pinakas, GrpcConnectionPool,
-        endpoint: [type: :production, host: "bigtable.googleapis.com", port: 443, ssl: []],
-        pool: [size: 10, name: MegasPinakas.ConnectionPool]
+      # For production (uses bigtable.googleapis.com + bigtableadmin.googleapis.com with verified TLS)
+      config :megas_pinakas, :goth, MyApp.Goth
+      config :megas_pinakas, :default_pool_size, 10
 
   ## Usage
 
@@ -139,12 +138,28 @@ defmodule MegasPinakas do
   @spec read_rows(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, [%Row{}]} | {:error, term()}
   def read_rows(project_id, instance_id, table_id, opts \\ []) do
+    case do_read_rows(project_id, instance_id, table_id, opts) do
+      {:ok, rows, _cursor} -> {:ok, rows}
+      {:error, reason, _cursor} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  @spec read_rows_with_cursor(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, [%Row{}], binary() | nil} | {:error, term(), binary() | nil}
+  def read_rows_with_cursor(project_id, instance_id, table_id, opts \\ []) do
+    do_read_rows(project_id, instance_id, table_id, opts)
+  end
+
+  defp do_read_rows(project_id, instance_id, table_id, opts) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
     max_rows = validate_max_rows!(Keyword.get(opts, :max_rows, :infinity))
     rows_limit = validate_rows_limit!(Keyword.get(opts, :rows_limit, 0))
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
       request = %ReadRowsRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, ""),
         rows: Keyword.get(opts, :rows),
         filter: Keyword.get(opts, :filter),
@@ -152,23 +167,41 @@ defmodule MegasPinakas do
         request_stats_view: :REQUEST_STATS_VIEW_UNSPECIFIED
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
 
       # Collect inside the operation, not after Client.execute/2 returns, so the
       # `[:megas_pinakas, :request, :*]` span and the `rescue` in Client.execute/2
       # both cover stream consumption. Consuming afterwards reported only the time
       # to obtain the stream handle — 12% of the real duration at 10k rows — and
       # let consumption exceptions escape uncaught after a *success* :stop event.
-      # `with` passes a non-matching value straight through, so RPC errors and
-      # assembly errors both surface unchanged.
-      with {:ok, stream} <- Stub.read_rows(channel, request, auth_opts),
-           {:ok, rows} <- RowAssembler.reduce_all(stream) do
-        enforce_max_rows(rows, max_rows)
+      case Stub.read_rows(channel, request, auth_opts) do
+        {:ok, stream} -> collect_read_rows_stream(stream, max_rows)
+        other -> other
       end
     end
 
-    Client.execute(operation)
+    case Client.execute(operation) do
+      {:ok, {rows, cursor}} -> {:ok, rows, cursor}
+      {:error, {:incomplete_read, inner, cursor}} -> {:error, {:incomplete_read, inner}, cursor}
+      {:error, reason} -> {:error, reason, nil}
+    end
   end
+
+  defp collect_read_rows_stream(stream, max_rows) do
+    case RowAssembler.reduce_all_with_cursor(stream) do
+      {:ok, rows, cursor} ->
+        wrap_max_rows_result(enforce_max_rows(rows, max_rows), cursor)
+
+      {:error, {:incomplete_read, inner}, cursor} when is_binary(cursor) ->
+        {:error, {:incomplete_read, inner, cursor}}
+
+      {:error, reason, _cursor} ->
+        {:error, reason}
+    end
+  end
+
+  defp wrap_max_rows_result({:ok, rows}, cursor), do: {:ok, {rows, cursor}}
+  defp wrap_max_rows_result({:error, reason}, _cursor), do: {:error, reason}
 
   # Both options are validated here, before the closure is built, so a bad
   # value raises at the call site rather than inside Client.execute/2 where it
@@ -181,10 +214,12 @@ defmodule MegasPinakas do
           ":max_rows must be :infinity or a positive integer, got: #{inspect(other)}"
   end
 
+  defp validate_rows_limit!(nil), do: 0
   defp validate_rows_limit!(n) when is_integer(n) and n >= 0, do: n
 
   defp validate_rows_limit!(other) do
-    raise ArgumentError, ":rows_limit must be a non-negative integer, got: #{inspect(other)}"
+    raise ArgumentError,
+          ":rows_limit must be a non-negative integer or nil, got: #{inspect(other)}"
   end
 
   # Asks the server for one row beyond the cap. That extra row is what makes the
@@ -260,13 +295,16 @@ defmodule MegasPinakas do
   @spec sample_row_keys(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, [%SampleRowKeysResponse{}]} | {:error, term()}
   def sample_row_keys(project_id, instance_id, table_id, opts \\ []) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %SampleRowKeysRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, "")
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
 
       case Stub.sample_row_keys(channel, request, auth_opts) do
         {:ok, stream} -> collect_response_stream(stream)
@@ -300,15 +338,18 @@ defmodule MegasPinakas do
           {:ok, %MutateRowResponse{}} | {:error, term()}
   def mutate_row(project_id, instance_id, table_id, row_key, mutations, opts \\ [])
       when is_binary(row_key) and is_list(mutations) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %MutateRowRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, ""),
         row_key: row_key,
         mutations: mutations
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.mutate_row(channel, request, auth_opts)
     end
 
@@ -362,16 +403,18 @@ defmodule MegasPinakas do
   @spec mutate_rows(String.t(), String.t(), String.t(), [map() | RowBuilder.t()], keyword()) ::
           {:ok, [%MutateRowsResponse.Entry{}]} | {:error, term()}
   def mutate_rows(project_id, instance_id, table_id, entries, opts \\ []) when is_list(entries) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
     request_entries = Enum.map(entries, &to_request_entry!/1)
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
       request = %MutateRowsRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, ""),
         entries: request_entries
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
 
       case Stub.mutate_rows(channel, request, auth_opts) do
         {:ok, stream} -> collect_mutate_rows_stream(stream)
@@ -448,9 +491,12 @@ defmodule MegasPinakas do
         opts \\ []
       )
       when is_binary(row_key) and is_list(true_mutations) and is_list(false_mutations) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %CheckAndMutateRowRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, ""),
         row_key: row_key,
         predicate_filter: predicate_filter,
@@ -458,7 +504,7 @@ defmodule MegasPinakas do
         false_mutations: false_mutations
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.check_and_mutate_row(channel, request, auth_opts)
     end
 
@@ -494,15 +540,18 @@ defmodule MegasPinakas do
         ) :: {:ok, %ReadModifyWriteRowResponse{}} | {:error, term()}
   def read_modify_write_row(project_id, instance_id, table_id, row_key, rules, opts \\ [])
       when is_binary(row_key) and is_list(rules) do
+    table_name = Config.table_path(project_id, instance_id, table_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %ReadModifyWriteRowRequest{
-        table_name: Config.table_path(project_id, instance_id, table_id),
+        table_name: table_name,
         app_profile_id: Keyword.get(opts, :app_profile_id, ""),
         row_key: row_key,
         rules: rules
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.read_modify_write_row(channel, request, auth_opts)
     end
 
@@ -706,10 +755,8 @@ defmodule MegasPinakas do
 
   The end bound is the prefix with its last non-`0xFF` byte incremented. A
   prefix made entirely of `0xFF` bytes has no such successor, so the range is
-  left open-ended (`end_key: nil`) rather than given an empty end key, which
-  BigTable would read as "before every key" and return nothing. An empty
-  prefix is the whole table.
-
+  left open-ended (`end_key: nil`, matching BigTable's unbounded semantics for
+  an unset or empty end key). An empty prefix covers the whole table.
   ## Examples
 
       MegasPinakas.row_range_prefix("user#")
@@ -980,7 +1027,7 @@ defmodule MegasPinakas do
       %{"cf" => %{"name" => "John Doe", "email" => "john@example.com"}}
 
   """
-  @spec row_to_map(%Row{}) :: map()
+  @spec row_to_map(%Row{} | nil) :: map()
   def row_to_map(%Row{families: families}) do
     Map.new(families, fn %{name: family_name, columns: columns} ->
       {family_name, columns_to_map(columns)}

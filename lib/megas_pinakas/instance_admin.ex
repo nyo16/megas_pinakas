@@ -78,40 +78,85 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec create_instance(String.t(), String.t(), map(), keyword()) ::
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def create_instance(project_id, instance_id, clusters_config, opts \\ []) do
+    request = create_instance_request(project_id, instance_id, clusters_config, opts)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
-      instance = %Instance{
-        display_name: Keyword.get(opts, :display_name, instance_id),
-        type: Keyword.get(opts, :type, :PRODUCTION),
-        labels: Keyword.get(opts, :labels, %{})
-      }
-
-      clusters =
-        Enum.map(clusters_config, fn {cluster_id, config} ->
-          location =
-            Config.location_path(project_id, config[:location] || config["location"])
-
-          cluster = %Cluster{
-            location: location,
-            serve_nodes: config[:serve_nodes] || config["serve_nodes"] || 3,
-            default_storage_type: config[:storage_type] || config["storage_type"] || :SSD
-          }
-
-          {cluster_id, cluster}
-        end)
-        |> Map.new()
-
-      request = %CreateInstanceRequest{
-        parent: Config.project_path(project_id),
-        instance_id: instance_id,
-        instance: instance,
-        clusters: clusters
-      }
-
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.create_instance(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec create_instance_request(String.t(), String.t(), map(), keyword()) ::
+          CreateInstanceRequest.t()
+  def create_instance_request(project_id, instance_id, clusters_config, opts \\ []) do
+    unless is_map(clusters_config) and not is_struct(clusters_config) and
+             map_size(clusters_config) > 0 do
+      raise ArgumentError,
+            "create_instance/4 requires a non-empty map of cluster configs, " <>
+              "got: #{inspect(clusters_config)}"
+    end
+
+    parent = Config.project_path(project_id)
+    _ = Config.instance_path(project_id, instance_id)
+
+    instance = %Instance{
+      display_name: Keyword.get(opts, :display_name, instance_id),
+      type: Keyword.get(opts, :type, :PRODUCTION),
+      labels: Keyword.get(opts, :labels, %{})
+    }
+
+    clusters =
+      Map.new(clusters_config, fn {cluster_id, config} ->
+        build_instance_cluster!(project_id, instance_id, cluster_id, config)
+      end)
+
+    %CreateInstanceRequest{
+      parent: parent,
+      instance_id: instance_id,
+      instance: instance,
+      clusters: clusters
+    }
+  end
+
+  defp build_instance_cluster!(project_id, instance_id, cluster_id, config)
+       when is_map(config) and not is_struct(config) do
+    _ = Config.cluster_path(project_id, instance_id, cluster_id)
+    location_id = fetch_cluster_location!(cluster_id, config)
+
+    cluster = %Cluster{
+      location: Config.location_path(project_id, location_id),
+      serve_nodes: config[:serve_nodes] || config["serve_nodes"] || 3,
+      default_storage_type: config[:storage_type] || config["storage_type"] || :SSD
+    }
+
+    {cluster_id, cluster}
+  end
+
+  defp build_instance_cluster!(_project_id, _instance_id, cluster_id, config) do
+    raise ArgumentError,
+          "cluster #{inspect(cluster_id)} config must be a map with :location, " <>
+            "got: #{inspect(config)}"
+  end
+
+  defp fetch_cluster_location!(cluster_id, config) do
+    location =
+      case {Map.fetch(config, :location), Map.fetch(config, "location")} do
+        {{:ok, value}, _} -> value
+        {:error, {:ok, value}} -> value
+        {:error, :error} -> nil
+      end
+
+    unless is_binary(location) and location != "" do
+      raise ArgumentError,
+            "cluster #{inspect(cluster_id)} requires a non-empty binary :location, " <>
+              "got: #{inspect(location)}"
+    end
+
+    location
   end
 
   @doc """
@@ -121,14 +166,14 @@ defmodule MegasPinakas.InstanceAdmin do
 
       {:ok, instance} = MegasPinakas.InstanceAdmin.get_instance("project", "my-instance")
   """
-  @spec get_instance(String.t(), String.t()) :: {:ok, %Instance{}} | {:error, term()}
-  def get_instance(project_id, instance_id) do
-    operation = fn channel ->
-      request = %GetInstanceRequest{
-        name: Config.instance_path(project_id, instance_id)
-      }
+  @spec get_instance(String.t(), String.t(), keyword()) :: {:ok, %Instance{}} | {:error, term()}
+  def get_instance(project_id, instance_id, opts \\ []) do
+    name = Config.instance_path(project_id, instance_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      request = %GetInstanceRequest{name: name}
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.get_instance(channel, request, auth_opts)
     end
 
@@ -149,13 +194,16 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec list_instances(String.t(), keyword()) ::
           {:ok, %ListInstancesResponse{}} | {:error, term()}
   def list_instances(project_id, opts \\ []) do
+    parent = Config.project_path(project_id)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
       request = %ListInstancesRequest{
-        parent: Config.project_path(project_id),
+        parent: parent,
         page_token: Keyword.get(opts, :page_token, "")
       }
 
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.list_instances(channel, request, auth_opts)
     end
 
@@ -166,8 +214,9 @@ defmodule MegasPinakas.InstanceAdmin do
   Partially updates a BigTable instance.
 
   Only the options given are written; everything else on the instance is left
-  untouched. Returns a long-running operation; resolve it with
-  `MegasPinakas.Admin.wait_operation/2` to get the updated
+  untouched. At least one of `:display_name`, `:type`, or `:labels` is required;
+  passing none raises `ArgumentError`. Returns a long-running operation; resolve
+  it with `MegasPinakas.Admin.wait_operation/2` to get the updated
   `Google.Bigtable.Admin.V2.Instance`.
 
   ## Options
@@ -186,33 +235,43 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec partial_update_instance(String.t(), String.t(), keyword()) ::
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def partial_update_instance(project_id, instance_id, opts \\ []) do
+    request = partial_update_instance_request(project_id, instance_id, opts)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
-      instance = %Instance{
-        name: Config.instance_path(project_id, instance_id),
-        display_name: Keyword.get(opts, :display_name),
-        type: Keyword.get(opts, :type),
-        labels: Keyword.get(opts, :labels)
-      }
-
-      # Build update mask paths
-      paths =
-        []
-        |> maybe_add_path(opts, :display_name, "display_name")
-        |> maybe_add_path(opts, :type, "type")
-        |> maybe_add_path(opts, :labels, "labels")
-
-      update_mask = %Google.Protobuf.FieldMask{paths: paths}
-
-      request = %PartialUpdateInstanceRequest{
-        instance: instance,
-        update_mask: update_mask
-      }
-
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.partial_update_instance(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec partial_update_instance_request(String.t(), String.t(), keyword()) ::
+          PartialUpdateInstanceRequest.t()
+  def partial_update_instance_request(project_id, instance_id, opts \\ []) do
+    paths =
+      []
+      |> maybe_add_path(opts, :display_name, "display_name")
+      |> maybe_add_path(opts, :type, "type")
+      |> maybe_add_path(opts, :labels, "labels")
+
+    if paths == [] do
+      raise ArgumentError,
+            "partial_update_instance/3 needs at least one of :display_name, :type, or :labels"
+    end
+
+    instance = %Instance{
+      name: Config.instance_path(project_id, instance_id),
+      display_name: Keyword.get(opts, :display_name),
+      type: Keyword.get(opts, :type),
+      labels: Keyword.get(opts, :labels)
+    }
+
+    %PartialUpdateInstanceRequest{
+      instance: instance,
+      update_mask: %Google.Protobuf.FieldMask{paths: paths}
+    }
   end
 
   @doc """
@@ -222,19 +281,24 @@ defmodule MegasPinakas.InstanceAdmin do
 
       {:ok, _} = MegasPinakas.InstanceAdmin.delete_instance("project", "my-instance")
   """
-  @spec delete_instance(String.t(), String.t()) ::
+  @spec delete_instance(String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, term()}
-  def delete_instance(project_id, instance_id) do
-    operation = fn channel ->
-      request = %DeleteInstanceRequest{
-        name: Config.instance_path(project_id, instance_id)
-      }
+  def delete_instance(project_id, instance_id, opts \\ []) do
+    request = delete_instance_request(project_id, instance_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.delete_instance(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec delete_instance_request(String.t(), String.t()) :: DeleteInstanceRequest.t()
+  def delete_instance_request(project_id, instance_id) do
+    %DeleteInstanceRequest{name: Config.instance_path(project_id, instance_id)}
   end
 
   # ============================================================================
@@ -264,24 +328,35 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec create_cluster(String.t(), String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def create_cluster(project_id, instance_id, cluster_id, location, opts \\ []) do
+    request = create_cluster_request(project_id, instance_id, cluster_id, location, opts)
+    timeout = Auth.validate_timeout!(opts)
+
     operation = fn channel ->
-      cluster = %Cluster{
-        location: Config.location_path(project_id, location),
-        serve_nodes: Keyword.get(opts, :serve_nodes, 3),
-        default_storage_type: Keyword.get(opts, :storage_type, :SSD)
-      }
-
-      request = %CreateClusterRequest{
-        parent: Config.instance_path(project_id, instance_id),
-        cluster_id: cluster_id,
-        cluster: cluster
-      }
-
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.create_cluster(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec create_cluster_request(String.t(), String.t(), String.t(), String.t(), keyword()) ::
+          CreateClusterRequest.t()
+  def create_cluster_request(project_id, instance_id, cluster_id, location, opts \\ []) do
+    parent = Config.instance_path(project_id, instance_id)
+    _ = Config.cluster_path(project_id, instance_id, cluster_id)
+
+    cluster = %Cluster{
+      location: Config.location_path(project_id, location),
+      serve_nodes: Keyword.get(opts, :serve_nodes, 3),
+      default_storage_type: Keyword.get(opts, :storage_type, :SSD)
+    }
+
+    %CreateClusterRequest{
+      parent: parent,
+      cluster_id: cluster_id,
+      cluster: cluster
+    }
   end
 
   @doc """
@@ -291,19 +366,24 @@ defmodule MegasPinakas.InstanceAdmin do
 
       {:ok, cluster} = MegasPinakas.InstanceAdmin.get_cluster("project", "instance", "cluster")
   """
-  @spec get_cluster(String.t(), String.t(), String.t()) ::
+  @spec get_cluster(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %Cluster{}} | {:error, term()}
-  def get_cluster(project_id, instance_id, cluster_id) do
-    operation = fn channel ->
-      request = %GetClusterRequest{
-        name: Config.cluster_path(project_id, instance_id, cluster_id)
-      }
+  def get_cluster(project_id, instance_id, cluster_id, opts \\ []) do
+    request = get_cluster_request(project_id, instance_id, cluster_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.get_cluster(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec get_cluster_request(String.t(), String.t(), String.t()) :: GetClusterRequest.t()
+  def get_cluster_request(project_id, instance_id, cluster_id) do
+    %GetClusterRequest{name: Config.cluster_path(project_id, instance_id, cluster_id)}
   end
 
   @doc """
@@ -320,17 +400,24 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec list_clusters(String.t(), String.t(), keyword()) ::
           {:ok, %ListClustersResponse{}} | {:error, term()}
   def list_clusters(project_id, instance_id, opts \\ []) do
-    operation = fn channel ->
-      request = %ListClustersRequest{
-        parent: Config.instance_path(project_id, instance_id),
-        page_token: Keyword.get(opts, :page_token, "")
-      }
+    request = list_clusters_request(project_id, instance_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.list_clusters(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec list_clusters_request(String.t(), String.t(), keyword()) :: ListClustersRequest.t()
+  def list_clusters_request(project_id, instance_id, opts \\ []) do
+    %ListClustersRequest{
+      parent: Config.instance_path(project_id, instance_id),
+      page_token: Keyword.get(opts, :page_token, "")
+    }
   end
 
   @doc """
@@ -360,20 +447,26 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec update_cluster(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def update_cluster(project_id, instance_id, cluster_id, opts \\ []) do
-    serve_nodes = fetch_serve_nodes!(opts)
+    cluster = update_cluster_request(project_id, instance_id, cluster_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
-      # UpdateCluster RPC takes a Cluster directly
-      cluster = %Cluster{
-        name: Config.cluster_path(project_id, instance_id, cluster_id),
-        serve_nodes: serve_nodes
-      }
-
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.update_cluster(channel, cluster, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec update_cluster_request(String.t(), String.t(), String.t(), keyword()) :: %Cluster{}
+  def update_cluster_request(project_id, instance_id, cluster_id, opts \\ []) do
+    serve_nodes = fetch_serve_nodes!(opts)
+
+    %Cluster{
+      name: Config.cluster_path(project_id, instance_id, cluster_id),
+      serve_nodes: serve_nodes
+    }
   end
 
   @doc """
@@ -412,9 +505,10 @@ defmodule MegasPinakas.InstanceAdmin do
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def partial_update_cluster(project_id, instance_id, cluster_id, opts) do
     request = partial_update_cluster_request(project_id, instance_id, cluster_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.partial_update_cluster(channel, request, auth_opts)
     end
 
@@ -447,19 +541,24 @@ defmodule MegasPinakas.InstanceAdmin do
 
       {:ok, _} = MegasPinakas.InstanceAdmin.delete_cluster("project", "instance", "cluster")
   """
-  @spec delete_cluster(String.t(), String.t(), String.t()) ::
+  @spec delete_cluster(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, term()}
-  def delete_cluster(project_id, instance_id, cluster_id) do
-    operation = fn channel ->
-      request = %DeleteClusterRequest{
-        name: Config.cluster_path(project_id, instance_id, cluster_id)
-      }
+  def delete_cluster(project_id, instance_id, cluster_id, opts \\ []) do
+    request = delete_cluster_request(project_id, instance_id, cluster_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.delete_cluster(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec delete_cluster_request(String.t(), String.t(), String.t()) :: DeleteClusterRequest.t()
+  def delete_cluster_request(project_id, instance_id, cluster_id) do
+    %DeleteClusterRequest{name: Config.cluster_path(project_id, instance_id, cluster_id)}
   end
 
   # ============================================================================
@@ -501,9 +600,10 @@ defmodule MegasPinakas.InstanceAdmin do
           {:ok, %AppProfile{}} | {:error, term()}
   def create_app_profile(project_id, instance_id, app_profile_id, opts \\ []) do
     request = create_app_profile_request(project_id, instance_id, app_profile_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.create_app_profile(channel, request, auth_opts)
     end
 
@@ -514,6 +614,9 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec create_app_profile_request(String.t(), String.t(), String.t(), keyword()) ::
           CreateAppProfileRequest.t()
   def create_app_profile_request(project_id, instance_id, app_profile_id, opts) do
+    parent = Config.instance_path(project_id, instance_id)
+    _ = Config.app_profile_path(project_id, instance_id, app_profile_id)
+
     routing_policy =
       case routing_policy!(opts) do
         nil -> {:multi_cluster_routing_use_any, %AppProfile.MultiClusterRoutingUseAny{}}
@@ -526,7 +629,7 @@ defmodule MegasPinakas.InstanceAdmin do
     }
 
     %CreateAppProfileRequest{
-      parent: Config.instance_path(project_id, instance_id),
+      parent: parent,
       app_profile_id: app_profile_id,
       app_profile: app_profile,
       ignore_warnings: Keyword.get(opts, :ignore_warnings, false)
@@ -540,19 +643,24 @@ defmodule MegasPinakas.InstanceAdmin do
 
       {:ok, profile} = MegasPinakas.InstanceAdmin.get_app_profile("project", "instance", "profile")
   """
-  @spec get_app_profile(String.t(), String.t(), String.t()) ::
+  @spec get_app_profile(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, %AppProfile{}} | {:error, term()}
-  def get_app_profile(project_id, instance_id, app_profile_id) do
-    operation = fn channel ->
-      request = %GetAppProfileRequest{
-        name: Config.app_profile_path(project_id, instance_id, app_profile_id)
-      }
+  def get_app_profile(project_id, instance_id, app_profile_id, opts \\ []) do
+    request = get_app_profile_request(project_id, instance_id, app_profile_id)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.get_app_profile(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec get_app_profile_request(String.t(), String.t(), String.t()) :: GetAppProfileRequest.t()
+  def get_app_profile_request(project_id, instance_id, app_profile_id) do
+    %GetAppProfileRequest{name: Config.app_profile_path(project_id, instance_id, app_profile_id)}
   end
 
   @doc """
@@ -570,18 +678,25 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec list_app_profiles(String.t(), String.t(), keyword()) ::
           {:ok, %ListAppProfilesResponse{}} | {:error, term()}
   def list_app_profiles(project_id, instance_id, opts \\ []) do
-    operation = fn channel ->
-      request = %ListAppProfilesRequest{
-        parent: Config.instance_path(project_id, instance_id),
-        page_size: Keyword.get(opts, :page_size, 0),
-        page_token: Keyword.get(opts, :page_token, "")
-      }
+    request = list_app_profiles_request(project_id, instance_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.list_app_profiles(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec list_app_profiles_request(String.t(), String.t(), keyword()) :: ListAppProfilesRequest.t()
+  def list_app_profiles_request(project_id, instance_id, opts \\ []) do
+    %ListAppProfilesRequest{
+      parent: Config.instance_path(project_id, instance_id),
+      page_size: Keyword.get(opts, :page_size, 0),
+      page_token: Keyword.get(opts, :page_token, "")
+    }
   end
 
   @doc """
@@ -617,9 +732,10 @@ defmodule MegasPinakas.InstanceAdmin do
           {:ok, Google.Longrunning.Operation.t()} | {:error, term()}
   def update_app_profile(project_id, instance_id, app_profile_id, opts \\ []) do
     request = update_app_profile_request(project_id, instance_id, app_profile_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
     operation = fn channel ->
-      auth_opts = Auth.request_opts()
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.update_app_profile(channel, request, auth_opts)
     end
 
@@ -673,17 +789,25 @@ defmodule MegasPinakas.InstanceAdmin do
   @spec delete_app_profile(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, Google.Protobuf.Empty.t()} | {:error, term()}
   def delete_app_profile(project_id, instance_id, app_profile_id, opts \\ []) do
-    operation = fn channel ->
-      request = %DeleteAppProfileRequest{
-        name: Config.app_profile_path(project_id, instance_id, app_profile_id),
-        ignore_warnings: Keyword.get(opts, :ignore_warnings, false)
-      }
+    request = delete_app_profile_request(project_id, instance_id, app_profile_id, opts)
+    timeout = Auth.validate_timeout!(opts)
 
-      auth_opts = Auth.request_opts()
+    operation = fn channel ->
+      auth_opts = Auth.request_opts(timeout: timeout)
       Stub.delete_app_profile(channel, request, auth_opts)
     end
 
     Client.execute(operation, pool: Client.admin_pool())
+  end
+
+  @doc false
+  @spec delete_app_profile_request(String.t(), String.t(), String.t(), keyword()) ::
+          DeleteAppProfileRequest.t()
+  def delete_app_profile_request(project_id, instance_id, app_profile_id, opts \\ []) do
+    %DeleteAppProfileRequest{
+      name: Config.app_profile_path(project_id, instance_id, app_profile_id),
+      ignore_warnings: Keyword.get(opts, :ignore_warnings, false)
+    }
   end
 
   # ============================================================================
@@ -749,23 +873,15 @@ defmodule MegasPinakas.InstanceAdmin do
     end
   end
 
-  defp autoscaling_config!(config) when is_map(config) do
+  defp autoscaling_config!(config) when is_map(config) and not is_struct(config) do
     min_nodes = fetch_positive_int!(config, :min_serve_nodes)
     max_nodes = fetch_positive_int!(config, :max_serve_nodes)
     cpu = fetch_positive_int!(config, :cpu_utilization_percent)
-
-    storage =
-      config[:storage_utilization_gib_per_node] || config["storage_utilization_gib_per_node"]
+    storage = fetch_optional_positive_int!(config, :storage_utilization_gib_per_node)
 
     if max_nodes < min_nodes do
       raise ArgumentError,
             ":autoscaling max_serve_nodes (#{max_nodes}) must be >= min_serve_nodes (#{min_nodes})"
-    end
-
-    unless is_nil(storage) or (is_integer(storage) and storage > 0) do
-      raise ArgumentError,
-            ":autoscaling storage_utilization_gib_per_node must be a positive integer, " <>
-              "got: #{inspect(storage)}"
     end
 
     %Cluster.ClusterAutoscalingConfig{
@@ -784,6 +900,22 @@ defmodule MegasPinakas.InstanceAdmin do
     raise ArgumentError,
           ":autoscaling must be a map with :min_serve_nodes, :max_serve_nodes, and " <>
             ":cpu_utilization_percent, got: #{inspect(other)}"
+  end
+
+  defp fetch_optional_positive_int!(config, key) do
+    value =
+      case {Map.fetch(config, key), Map.fetch(config, Atom.to_string(key))} do
+        {{:ok, v}, _} -> v
+        {:error, {:ok, v}} -> v
+        {:error, :error} -> nil
+      end
+
+    unless is_nil(value) or (is_integer(value) and value > 0) do
+      raise ArgumentError,
+            ":autoscaling #{key} must be a positive integer, got: #{inspect(value)}"
+    end
+
+    value
   end
 
   defp fetch_positive_int!(config, key) do
@@ -825,13 +957,15 @@ defmodule MegasPinakas.InstanceAdmin do
     end
   end
 
-  defp single_cluster_routing!(config) when is_map(config) do
+  defp single_cluster_routing!(config) when is_map(config) and not is_struct(config) do
     cluster_id = config[:cluster_id] || config["cluster_id"]
 
     unless is_binary(cluster_id) and cluster_id != "" do
       raise ArgumentError,
             ":single_cluster_routing requires a non-empty :cluster_id, got: #{inspect(config)}"
     end
+
+    Config.validate_segment!(cluster_id, :cluster_id)
 
     allow_writes =
       case {Map.fetch(config, :allow_transactional_writes),

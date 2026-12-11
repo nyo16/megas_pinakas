@@ -206,23 +206,32 @@ defmodule MegasPinakasTest do
   end
 
   describe "filter builders" do
-    test "column_filter/2 creates a filter for specific column" do
+    test "column_filter/2 creates an exact column range filter" do
       filter = MegasPinakas.column_filter("cf", "col")
 
-      assert %RowFilter{filter: {:chain, chain}} = filter
-      assert length(chain.filters) == 2
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %Google.Bigtable.V2.ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, "col"},
+                    end_qualifier: {:end_qualifier_closed, "col"}
+                  }}
+             } = filter
     end
 
-    test "column_filter/2 anchors the qualifier so it cannot substring-match" do
-      filter = MegasPinakas.column_filter("cf", "name")
+    test "column_filter/2 preserves literal characters without regex escaping" do
+      filter = MegasPinakas.column_filter("cf", "user.name with spaces")
 
-      assert qualifier_regex(filter) == "^name$"
-    end
-
-    test "column_filter/2 escapes regex metacharacters in the qualifier" do
-      filter = MegasPinakas.column_filter("cf", "user.name")
-
-      assert qualifier_regex(filter) == "^user\\.name$"
+      assert %RowFilter{
+               filter:
+                 {:column_range_filter,
+                  %Google.Bigtable.V2.ColumnRange{
+                    family_name: "cf",
+                    start_qualifier: {:start_qualifier_closed, "user.name with spaces"},
+                    end_qualifier: {:end_qualifier_closed, "user.name with spaces"}
+                  }}
+             } = filter
     end
 
     test "family_filter/1 creates a filter for column family" do
@@ -376,16 +385,49 @@ defmodule MegasPinakasTest do
       assert_raise FunctionClauseError, fn -> read_modify_write_row.("p", "i", "t", 123, []) end
       assert_raise FunctionClauseError, fn -> read_modify_write_row.("p", "i", "t", "k", nil) end
     end
+
+    test "Data and Admin entrypoints validate per-call :timeout before any RPC" do
+      for bad <- [0, -1, "5000"] do
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.read_rows("p", "i", "t", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.mutate_row("p", "i", "t", "k", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.mutate_rows("p", "i", "t", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.sample_row_keys("p", "i", "t", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.check_and_mutate_row("p", "i", "t", "k", nil, [], [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.read_modify_write_row("p", "i", "t", "k", [], timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.Admin.list_tables("p", "i", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.Admin.get_operation("operations/op-1", timeout: bad)
+        end
+
+        assert_raise ArgumentError, ~r/:timeout must be a positive integer/, fn ->
+          MegasPinakas.InstanceAdmin.list_instances("p", timeout: bad)
+        end
+      end
+    end
   end
 
   # Helper to build test rows
-  # Digs the qualifier regex out of the chain that column_filter/2 builds.
-  defp qualifier_regex(%RowFilter{filter: {:chain, %RowFilter.Chain{filters: filters}}}) do
-    Enum.find_value(filters, fn
-      %RowFilter{filter: {:column_qualifier_regex_filter, regex}} -> regex
-      _ -> nil
-    end)
-  end
 
   defp build_test_row(key, families_data) do
     families = Enum.map(families_data, &build_test_family/1)

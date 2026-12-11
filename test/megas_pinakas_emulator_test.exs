@@ -203,5 +203,45 @@ defmodule MegasPinakasEmulatorTest do
       assert Types.read_cells(p(), i(), @table, "rc#2", [{:integer, "cf", "age"}]) ==
                {:error, {:decode, "cf:age", :invalid_integer_format}}
     end
+
+    test "read_string/7 and read_cells/6 return latest version only, chain caller :filter, and deduplicate columns" do
+      row_key = "rc#multi_ver"
+
+      assert {:ok, _} =
+               MegasPinakas.mutate_row(p(), i(), @table, row_key, [
+                 MegasPinakas.set_cell("cf", "name", "v1", timestamp_micros: 1_000_000),
+                 MegasPinakas.set_cell("cf", "name", "v2", timestamp_micros: 2_000_000),
+                 MegasPinakas.set_cell("cf", "extra", "ignored", timestamp_micros: 2_000_000)
+               ])
+
+      assert Types.read_string(p(), i(), @table, row_key, "cf", "name") == {:ok, "v2"}
+
+      # Caller filter restricting timestamp to t=1s still finds v1 because caller filter runs before limit(1).
+      ts_filter = MegasPinakas.Filter.timestamp_range_filter(1_000_000, 1_500_000)
+
+      assert Types.read_string(p(), i(), @table, row_key, "cf", "name", filter: ts_filter) ==
+               {:ok, "v1"}
+
+      # Duplicate column specs succeed and return latest value.
+      assert Types.read_cells(p(), i(), @table, row_key, [
+               {:string, "cf", "name"},
+               {:string, "cf", "name"}
+             ]) == {:ok, %{"cf:name" => "v2"}}
+    end
+  end
+
+  describe "read_rows/4 rows_limit: nil" do
+    test "treats rows_limit: nil as unlimited" do
+      write("rl#1", "v", "1")
+      write("rl#2", "v", "2")
+
+      assert {:ok, rows} =
+               MegasPinakas.read_rows(p(), i(), @table,
+                 rows: MegasPinakas.row_set(["rl#1", "rl#2"]),
+                 rows_limit: nil
+               )
+
+      assert Enum.map(rows, &MegasPinakas.row_key/1) == ["rl#1", "rl#2"]
+    end
   end
 end

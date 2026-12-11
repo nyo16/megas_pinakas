@@ -5,6 +5,123 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Hardening, security, correctness, and test-isolation release (targeting `0.8.0`).
+
+### Breaking
+
+- **Erlang/OTP 27+ required.** Updating `grpc_connection_pool` to `~> 0.5.8`
+  (and `cowlib >= 2.21`) requires OTP 27+ for Erlang `maybe` syntax.
+- **`Auth` fails closed when `:goth` is configured.** `Goth.fetch/1` returning
+  `{:error, reason}` now returns `{:error, {:goth_error, reason}}` instead of
+  silently falling back to the ambient `gcloud` CLI. Non-boolean values for
+  `:allow_gcloud_auth_fallback` raise `ArgumentError`.
+- **Strict TLS enforcement and unified emulator precedence in `MegasPinakas.Config`.**
+  `MegasPinakas.Config.build_pool_config/0` and
+  `MegasPinakas.Config.build_admin_pool_config/0` reject any non-`:local`
+  `GrpcConnectionPool` endpoint without valid TLS (`ssl: []`, omitted `:ssl`,
+  or empty `:credentials` raise `ArgumentError`).
+  `BIGTABLE_EMULATOR_HOST` now takes consistent precedence over
+  `GrpcConnectionPool` and `:emulator` across `emulator?/0` and both pools.
+- **BigTable resource path validation.** `Config` path builders (`project_path/1`,
+  `instance_path/2`, `table_path/3`, `cluster_path/3`, `backup_path/4`,
+  `app_profile_path/3`, `location_path/2`) raise `ArgumentError` on non-binary,
+  empty, `"."`, `".."`, `"-"`, slash-containing, or control-byte segments.
+  Wildcard backup listing in `Admin.list_backups/4` now uses explicit
+  `cluster_id: :all`. `Admin.get_operation/2` rejects empty or malformed names.
+- **Compressed ETF rejection and strict cache envelope decoding.**
+  `Types.decode(:term, _)` rejects compressed ETF payloads
+  (`<<131, 80, _::binary>>`) with `{:error, :unsafe_or_invalid_term}` to prevent
+  decompression bombs; `Cache` rejects structs and maps with extra keys.
+- **`RowAssembler.reduce_all/1` fails on uncommitted trailing rows.** A stream
+  that ends mid-row now returns `{:error, {:incomplete_read, :uncommitted_row}}`
+  instead of silently dropping the partial row. Malformed `{:commit_row, true}`
+  chunks (no row key or open split value) return `{:error, :malformed_commit_row}`.
+- **Decode error propagation in `Counter` and `CounterTTL`.**
+  `Counter.increment_many/6` and `CounterTTL.get_window/7` now surface cell
+  decode errors instead of swallowing them as `nil`/`0`.
+- **Strict row-key parsing in `CounterTTL` and `TimeSeries`.**
+  `CounterTTL.parse_row_key/1` and `TimeSeries.parse_row_key/1` return
+  `{:error, :invalid_format}` when no `#` separator is present, and
+  `TimeSeries.from_reverse_timestamp/1` requires an exact 19-digit unsigned
+  ASCII string.
+- **Up-front entry validation in `Batch.write/5`.** Entries with `0` or
+  `> 100_000` mutations now raise `ArgumentError` before the first chunk is sent.
+
+### Security
+
+- Redacted invalid token-source return values in `Auth.Cache` to structural
+  shape metadata only so raw Bearer tokens cannot leak into errors or logs.
+- Scrubbed frame argument lists to integer arities on `[:megas_pinakas, :request, :exception]`
+  telemetry stacktraces in `Client`.
+- Replaced `System.cmd("gcloud", ...)` with an Erlang `Port` resolved via
+  `System.find_executable/1` that kills the OS child process (`os_pid`) on
+  timeout; `Auth.Cache` no longer bypasses the cache on `:timeout` (returns
+  `{:error, :token_refresh_timeout}`) and tracks negative-cache TTL with
+  monotonic time.
+- Updated this repository's `config/runtime.exs` to validate
+  `MEGAS_PINAKAS_GOTH_NAME` as an Elixir module name via `Module.concat/1` and
+  `MEGAS_PINAKAS_POOL_SIZE` as a positive integer (downstream Hex consumers
+  configure `:goth` and `:default_pool_size` in their own `config/runtime.exs`).
+- Hardened GitHub Actions CI: pinned actions to 40-char commit SHAs with
+  `persist-credentials: false`, added `environment: hex-publish`, replaced
+  `mix docs --warnings-as-errors` and `mix hex.audit`, and pinned the emulator
+  Docker image (`google/cloud-sdk:489.0.0-emulators`).
+- Updated dependencies (`grpc_connection_pool ~> 0.5.8` and direct runtime
+  declarations for `grpc`, `jason`, and `telemetry`), bringing `mix hex.audit`
+  advisories from 23 to 0.
+
+### Fixed
+
+- `MegasPinakas.Config.build_admin_pool_config/0` now inherits TLS, connection, interceptor,
+  and pool settings from custom non-`:local` `GrpcConnectionPool` configs.
+- `RowAssembler`: lexicographic sorting of columns and families for wide rows
+  (>32 columns), qualifier reset on family change, and O(N) iodata accumulation
+  for split cell values.
+- `Streaming`: empty `end_key` treated as unbounded, `{:start_key_open, last_key}`
+  pagination (fixes 4096-byte row-key overflow), `last_scanned_row_key` retry
+  cursor advancement on sparse filtered scans, persisted sorted/pruned `row_set`,
+  capped jittered backoff, dropped `:max_rows`, and key-only filter chaining in
+  `count_rows/4` and `rows_exist?/4`.
+- `Filter`: added RE2-safe `escape_re2/1` (preserving spaces and `#`, escaping
+  only the 14 RE2 metacharacters plus control/invalid-UTF-8 hex escapes),
+  switched `column_filter/2` to exact `ColumnRange` matching, and guarded
+  `time_window_filter/2` counts and units.
+- `Types`: added server-side column and `cells_per_column_limit_filter(1)`
+  filtering to single-cell and `read_cells/6` reads, short-circuited
+  `read_cells(..., [])`, and pre-validated cell specs in `read_cells/6` and
+  `write_cells/6`.
+- `Cache`: fixed `get_many(..., [])` full-table scan bug and routed
+  `delete_many/5` through `Batch.write/5` for empty-list and >100k chunking.
+- `Counter` / `CounterTTL`: short-circuited `increment_many(..., [])`, fixed
+  `Counter.get/7` filter chain order so caller filters cannot reveal stale
+  versions, added int64 overflow check (`{:error, :integer_overflow}`) in
+  `increment_if_exists/8`, fixed `increment_with_limit/6` to validate positive
+  `:amount` and check `count + amount <= limit`, and switched bucket alignment
+  to `Integer.floor_div/2`.
+- `TimeSeries`: eliminated `#` delimiter collisions in `query_recent/5` via
+  closed 19-digit row range + RE2 row-key filter, routed `write_points/5`
+  through `Batch.write/5`, guarded `reverse_timestamp/1` bounds, validated
+  int64 values and JSON tags, cleared stale tags on tagless overwrites, and
+  filtered reads to the target family and latest cell version.
+- `Admin` / `InstanceAdmin`: added per-call `:timeout` support via
+  `Auth.request_opts/1`, bounded `wait_operation/2` poll timeouts to remaining
+  deadline with `:unavailable` retry, required positive GC rule limits and
+  non-nil `:expire_time` in `create_backup/6`, fixed `Map.fetch` for optional
+  `storage_utilization_gib_per_node`, and pre-validated `create_instance/4`
+  and `partial_update_instance/3`.
+- `MegasPinakas.read_rows/4` now accepts `rows_limit: nil` as `0` (unlimited),
+  matching `Streaming`.
+
+### Changed
+
+- Split `AdminEmulatorTest` and `InstanceAdminEmulatorTest` into `async: false`
+  modules, removed `Process.sleep` timing flakes across tests, and expanded
+  test coverage for Auth, Config, Admin/InstanceAdmin request builders, Batch,
+  RowAssembler, Streaming, Filter, Types, Cache, Counter, CounterTTL, and
+  TimeSeries.
+
 ## [0.7.0] - 2026-09-03
 
 A remediation release. Several of these were production outages or silent

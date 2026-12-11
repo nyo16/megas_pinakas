@@ -8,7 +8,7 @@ defmodule MegasPinakas.AuthTest do
   alias MegasPinakas.Test.Emulator
 
   @env_var "BIGTABLE_EMULATOR_HOST"
-  @keys [:emulator, :goth, :token_source, :allow_gcloud_auth_fallback]
+  @keys [:emulator, :goth, :token_source, :allow_gcloud_auth_fallback, GrpcConnectionPool]
 
   # Applies `overrides` (a keyword of app-env keys; `nil` deletes) plus the OS
   # env var, runs `fun`, and restores everything. The cache is invalidated on
@@ -41,7 +41,7 @@ defmodule MegasPinakas.AuthTest do
   defp put_os_env(value), do: System.put_env(@env_var, value)
 
   # Production-shaped environment: no emulator, gcloud never spawned.
-  @production [emulator: nil, allow_gcloud_auth_fallback: false]
+  @production [emulator: nil, allow_gcloud_auth_fallback: false, GrpcConnectionPool: nil]
 
   describe "request_opts/0 in emulator mode" do
     test "returns timeout only when emulator is configured" do
@@ -149,9 +149,12 @@ defmodule MegasPinakas.AuthTest do
       assert Process.whereis(Cache) == cache_pid
     end
 
-    test "a token source returning the wrong shape is rejected" do
+    test "a token source returning the wrong shape is rejected without leaking the value" do
       with_auth_env(@production ++ [token_source: fn -> {:ok, "Bearer x"} end], nil, fn ->
-        assert {:error, {:invalid_token_source_result, {:ok, "Bearer x"}}} = Auth.get_token()
+        assert {:error, {:invalid_token_source_result, {:ok, :binary}}} =
+                 result = Auth.get_token()
+
+        refute inspect(result) =~ "Bearer x"
       end)
     end
   end

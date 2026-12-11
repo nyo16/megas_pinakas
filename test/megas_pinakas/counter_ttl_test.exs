@@ -72,13 +72,31 @@ defmodule MegasPinakas.CounterTTLTest do
                CounterTTL.parse_row_key("api#v1#endpoint#1704067200")
     end
 
-    test "returns error for invalid format (no timestamp)" do
+    test "returns error for invalid format (no timestamp or missing separator)" do
       assert CounterTTL.parse_row_key("user#123#abc") == {:error, :invalid_format}
+      assert CounterTTL.parse_row_key("1704067200") == {:error, :invalid_format}
+      assert CounterTTL.parse_row_key("") == {:error, :invalid_format}
     end
 
     test "handles simple key" do
       assert {:ok, %{key: "mykey", bucket_timestamp: 1_704_067_200}} =
                CounterTTL.parse_row_key("mykey#1704067200")
+    end
+  end
+
+  describe "negative timestamps and amount validation" do
+    test "build_row_key/3 uses floor division for negative timestamps" do
+      assert CounterTTL.build_row_key("k", :minute, -1) == "k#-60"
+      assert CounterTTL.build_row_key("k", :minute, -60) == "k#-60"
+      assert CounterTTL.build_row_key("k", :minute, -61) == "k#-120"
+    end
+
+    test "increment_with_limit/6 rejects non-positive :amount before issuing any RPC" do
+      for bad <- [0, -1, "2"] do
+        assert_raise ArgumentError, ~r/:amount must be a positive integer/, fn ->
+          CounterTTL.increment_with_limit("p", "i", "t", "k", 10, amount: bad)
+        end
+      end
     end
   end
 
@@ -358,6 +376,50 @@ defmodule MegasPinakas.CounterTTLEmulatorTest do
                  10,
                  opts
                )
+    end
+
+    test "rejects when current count + amount would exceed limit", %{key: key} do
+      opts = [bucket: @bucket, family: @family, qualifier: @qualifier]
+
+      assert CounterTTL.increment_with_limit(
+               Emulator.project(),
+               Emulator.instance(),
+               @table,
+               key,
+               10,
+               Keyword.put(opts, :amount, 7)
+             ) == {:ok, 7}
+
+      assert {:error, :rate_limited, _} =
+               CounterTTL.increment_with_limit(
+                 Emulator.project(),
+                 Emulator.instance(),
+                 @table,
+                 key,
+                 10,
+                 Keyword.put(opts, :amount, 4)
+               )
+
+      assert CounterTTL.get_current(
+               Emulator.project(),
+               Emulator.instance(),
+               @table,
+               key,
+               @family,
+               @qualifier,
+               bucket: @bucket
+             ) == {:ok, 7}
+    end
+
+    test "get_window/7 propagates decode error on corrupt counter cell", %{key: key} do
+      row_key = CounterTTL.build_row_key(key, @bucket)
+
+      assert {:ok, _} =
+               MegasPinakas.mutate_row(Emulator.project(), Emulator.instance(), @table, row_key, [
+                 MegasPinakas.set_cell(@family, @qualifier, "bad")
+               ])
+
+      assert get_window(key, 1) == {:error, :invalid_integer_format}
     end
   end
 end
