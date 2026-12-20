@@ -140,8 +140,8 @@ metadata is sent.
 - **MegasPinakas.RowAssembler** - `new/0`, `reduce_all/1`, `apply_chunk/2`. A chunk with omitted family/qualifier and empty value is a real cell, not a commit marker.
 
 ### Key Dependencies
-- **grpc_connection_pool** (~> 0.5.2) - GRPC connection pooling with health monitoring
-- **googleapis_proto_ex** (~> 0.4) - Pre-compiled BigTable protobuf definitions (no Operations service; see `MegasPinakas.Longrunning`)
+- **grpc_connection_pool** (~> 0.6.0) - GRPC connection pooling with health monitoring
+- **googleapis_proto_ex** (~> 0.5) - Pre-compiled BigTable protobuf definitions (no Operations service; see `MegasPinakas.Longrunning`)
 - **goth** (~> 1.4, `optional: true`) - Google Cloud token management; users add it to their own deps
 
 ### Service Stubs Used

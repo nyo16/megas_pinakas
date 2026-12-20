@@ -110,9 +110,9 @@ defmodule MegasPinakas.MixProject do
 
   defp deps do
     [
-      {:grpc_connection_pool, "~> 0.5.8"},
+      {:grpc_connection_pool, "~> 0.6.0"},
       {:grpc, "~> 1.1"},
-      {:googleapis_proto_ex, "~> 0.4"},
+      {:googleapis_proto_ex, "~> 0.5"},
       {:jason, "~> 1.4"},
       {:telemetry, "~> 1.0"},
       {:goth, "~> 1.4", optional: true},

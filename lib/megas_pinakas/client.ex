@@ -200,7 +200,11 @@ defmodule MegasPinakas.Client do
   ## Examples
 
       MegasPinakas.Client.status()
-      # => %{status: :healthy, current_size: 5, expected_size: 5}
+      # => %{pool_name: MegasPinakas.ConnectionPool, status: :healthy,
+      #      current_size: 5, expected_size: 5, in_flight: 0}
+
+  `:in_flight` counts `GrpcConnectionPool.with_channel/2` calls only, so it
+  stays `0` for requests made through `execute/2`.
   """
   @spec status(keyword()) :: map()
   def status(opts \\ []) do
