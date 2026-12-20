@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Dependency refresh (targeting `0.8.1`). No API changes.
+
+### Changed
+
+- **`grpc_connection_pool` requirement raised to `~> 0.6.0`** (locked 0.5.8 →
+  0.6.0). `~> 0.5.8` could not be resolved alongside packages that already
+  require 0.6, such as `pubsub_grpc >= 0.8.3`. `MegasPinakas.Client` still
+  checks channels out with `GrpcConnectionPool.get_channel/1`, so the pool
+  features built on `with_channel/2` in-flight tracking (`:least_in_flight`,
+  `:peak_ewma`, `max_streams`, circuit breaking, graceful draining) do not see
+  MegasPinakas RPCs.
+- **`googleapis_proto_ex` requirement raised to `~> 0.5`** (locked 0.4.0 →
+  0.5.0): protos regenerated from `googleapis` as of 2026-12-19. Additive only;
+  brings the Bigtable v2 session messages and the Admin v2 memory layer types.
+- `MegasPinakas.Client.status/1` now also returns `:in_flight` and can report
+  `status: :draining`, as provided by `grpc_connection_pool` 0.6.
+
+### Security
+
+- Updated locked `mint` 1.11.0 → 1.12.1 and `hpax` 1.1.0 → 1.1.1, clearing the
+  nine advisories against the previous lock (six in `mint`, including
+  CVE-2026-144982, and three in `hpax`). Also `cowlib` 2.23.0 → 2.24.0.
+
 ## [0.8.0] - 2026-12-10
 
 This release hardens authentication, resource validation, streaming reads, and batch writes.
