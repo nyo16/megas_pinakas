@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.2] - 2026-12-20
 
-Pool in-flight tracking (targeting `0.8.2`). No API changes.
+Pool in-flight tracking. No API changes.
 
 ### Changed
 
@@ -674,6 +674,7 @@ Measured with Benchee on an Apple M4 Max against the BigTable emulator
 - Support for BigTable emulator and production (via Goth)
 - Configurable pool size and timeouts
 
+[0.8.2]: https://github.com/nyo16/megas_pinakas/releases/tag/v0.8.2
 [0.8.1]: https://github.com/nyo16/megas_pinakas/releases/tag/v0.8.1
 [0.8.0]: https://github.com/nyo16/megas_pinakas/releases/tag/v0.8.0
 [0.7.0]: https://github.com/nyo16/megas_pinakas/releases/tag/v0.7.0
