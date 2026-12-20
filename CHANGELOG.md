@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Pool in-flight tracking (targeting `0.8.2`). No API changes.
+
+### Changed
+
+- **Requests run inside `GrpcConnectionPool.with_channel/2`.**
+  `MegasPinakas.Client.execute/2` used `get_channel/1`, so the pool never saw a
+  MegasPinakas request as in flight. Each request is now counted on its channel
+  until the operation returns, including the time spent draining a streamed
+  response. The pool options that act on that count now apply when set under
+  `config :megas_pinakas, GrpcConnectionPool, pool: [...]`:
+  `strategy: :least_in_flight` / `:peak_ewma`, `max_streams`, `circuit_breaker`
+  and `autoscaling`. The defaults are unchanged (`:round_robin`, no stream cap,
+  no circuit breaker).
+- `GrpcConnectionPool.drain/2` and `GrpcConnectionPool.Drainer` now wait for
+  in-flight MegasPinakas requests on `MegasPinakas.ConnectionPool` and
+  `MegasPinakas.AdminConnectionPool`.
+- `MegasPinakas.Client.status/1` reports the live `:in_flight` count instead of
+  `0`.
+- `{:error, {:pool_error, :max_streams_reached}}` is a new error, returned only
+  when `max_streams` is configured and every channel tried is at its cap.
+- The circuit breaker counts `UNAVAILABLE` and `DEADLINE_EXCEEDED` returned by an
+  RPC. A failure in the middle of a streamed response
+  (`{:error, {:incomplete_read, _}}`) is not counted.
+
 ## [0.8.1] - 2026-12-20
 
 Dependency refresh. No API changes.

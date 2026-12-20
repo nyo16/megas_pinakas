@@ -22,6 +22,12 @@ defmodule MegasPinakas.Client do
   This module wraps the GrpcConnectionPool to provide a simple interface
   for executing operations with automatic connection management.
 
+  Each operation runs inside `GrpcConnectionPool.with_channel/2`, so the pool
+  counts the request as in flight on its channel until the operation returns,
+  including the time spent draining a streamed response. That count is what the
+  pool's `:least_in_flight` and `:peak_ewma` strategies, `max_streams`,
+  `circuit_breaker`, `autoscaling` and graceful draining act on.
+
   All gRPC responses are normalized through `MegasPinakas.Response.format/1`,
   converting raw gRPC errors into idiomatic `{:error, {status_atom, message}}` tuples.
 
@@ -32,7 +38,10 @@ defmodule MegasPinakas.Client do
     * `{:error, {status_atom, message}}` — the RPC ran and the server rejected it
     * `{:error, {:auth_error, reason}}` — no access token could be obtained
       (`MegasPinakas.AuthError` raised by `MegasPinakas.Auth.request_opts/0`)
-    * `{:error, {:pool_error, reason}}` — no connection was available
+    * `{:error, {:pool_error, reason}}` — no channel could be checked out:
+      `:not_connected`, `:draining` (the pool is shutting down) or
+      `:max_streams_reached` (every channel tried is at the pool's
+      `max_streams` cap)
     * `{:error, {:execution_error, message}}` — the operation raised; `message`
       is `Exception.message/1` of the exception
     * `{:error, {:execution_error, {:exit | :throw, term}}}` — the operation
@@ -95,26 +104,44 @@ defmodule MegasPinakas.Client do
       metadata
     )
 
-    case GrpcConnectionPool.get_channel(pool_name) do
-      {:ok, channel} -> run(operation_fn, channel, start_time, metadata)
-      {:error, reason} -> stop(start_time, metadata, {:error, {:pool_error, reason}})
+    case GrpcConnectionPool.with_channel(pool_name, &run(operation_fn, &1)) do
+      {:completed, result} ->
+        stop(start_time, metadata, result)
+
+      {:error, %GRPC.RPCError{}} = rpc_error ->
+        stop(start_time, metadata, Response.format(rpc_error))
+
+      {:raised, kind, reason, stacktrace} ->
+        exception(start_time, metadata, kind, reason, stacktrace)
+
+      {:error, reason} ->
+        stop(start_time, metadata, {:error, {:pool_error, reason}})
     end
   end
 
-  defp run(operation_fn, channel, start_time, metadata) do
-    result = operation_fn.(channel) |> Response.format()
-    stop(start_time, metadata, result)
+  # The callback given to `GrpcConnectionPool.with_channel/2`. Every outcome of
+  # the operation is tagged here, and nothing is allowed to escape, because of
+  # how with_channel/2 treats its callback:
+  #
+  #   * it reports its own failures as `{:error, atom}`, so an operation result
+  #     of that shape would otherwise be mistaken for a pool error;
+  #   * it rescues `ArgumentError` around the callback and reports that as
+  #     `{:error, :not_connected}`.
+  #
+  # A gRPC error is the one value returned untagged: the pool's circuit breaker
+  # recognises transport failures by that exact shape.
+  defp run(operation_fn, channel) do
+    case operation_fn.(channel) do
+      {:error, %GRPC.RPCError{status: status}} = rpc_error when is_integer(status) -> rpc_error
+      other -> {:completed, Response.format(other)}
+    end
   rescue
     # Auth failure is a completed request with a known outcome, not a crash:
     # the operation deliberately aborted before sending anything.
-    e in MegasPinakas.AuthError ->
-      stop(start_time, metadata, {:error, {:auth_error, e.reason}})
-
-    e ->
-      exception(start_time, metadata, :error, e, __STACKTRACE__)
+    e in MegasPinakas.AuthError -> {:completed, {:error, {:auth_error, e.reason}}}
+    e -> {:raised, :error, e, __STACKTRACE__}
   catch
-    kind, reason ->
-      exception(start_time, metadata, kind, reason, __STACKTRACE__)
+    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
   end
 
   defp stop(start_time, metadata, result) do
@@ -203,8 +230,8 @@ defmodule MegasPinakas.Client do
       # => %{pool_name: MegasPinakas.ConnectionPool, status: :healthy,
       #      current_size: 5, expected_size: 5, in_flight: 0}
 
-  `:in_flight` counts `GrpcConnectionPool.with_channel/2` calls only, so it
-  stays `0` for requests made through `execute/2`.
+  `:in_flight` is the number of `execute/2` operations currently running on the
+  pool. `:status` is `:healthy`, `:degraded`, `:down` or `:draining`.
   """
   @spec status(keyword()) :: map()
   def status(opts \\ []) do
