@@ -86,6 +86,45 @@ precedence over both `GrpcConnectionPool` and `:emulator` across both pools and
 > `pool_enabled: true` alongside `MegasPinakas` — `MegasPinakas` already manages
 > dedicated `GrpcConnectionPool` pools for Data and Admin channels.
 
+### Load-aware routing, admission control and draining
+
+Every request runs inside `GrpcConnectionPool.with_channel/2`, so the pool counts
+it as in flight on its channel until the operation returns, including the time
+spent draining a streamed response. The `pool:` options that act on that count
+apply to MegasPinakas requests:
+
+```elixir
+# config/runtime.exs
+config :megas_pinakas, GrpcConnectionPool,
+  endpoint: [
+    type: :production,
+    host: "bigtable.googleapis.com",
+    port: 443,
+    ssl: GrpcConnectionPool.Config.default_production_ssl()
+  ],
+  pool: [
+    size: 10,
+    # Route each request to the channel with fewer requests in flight.
+    strategy: :least_in_flight,
+    # Refuse a request instead of queueing it behind a saturated channel.
+    max_streams: 100,
+    # Stop routing to a channel after 5 consecutive transport errors.
+    circuit_breaker: [error_threshold: 5, cooldown_ms: 10_000]
+  ]
+```
+
+- `MegasPinakas.Client.status/1` reports the live `in_flight` count.
+- A request refused by `max_streams` returns
+  `{:error, {:pool_error, :max_streams_reached}}`.
+- The circuit breaker counts `UNAVAILABLE` and `DEADLINE_EXCEEDED` returned by an
+  RPC. A failure in the middle of a streamed response
+  (`{:error, {:incomplete_read, _}}`) is not counted.
+- `GrpcConnectionPool.drain/2` and `GrpcConnectionPool.Drainer` wait for in-flight
+  requests on `MegasPinakas.ConnectionPool` and `MegasPinakas.AdminConnectionPool`.
+  Requests started while a pool drains return `{:error, {:pool_error, :draining}}`.
+
+The defaults are unchanged: `:round_robin`, no stream cap and no circuit breaker.
+
 ### Production with Goth Authentication
 
 **Goth is the recommended setup for production.** MegasPinakas has three token
@@ -981,7 +1020,7 @@ Every high-level function returns one of:
 | --- | --- |
 | `{:error, {status_atom, message}}` | The RPC ran and the server rejected it (`:not_found`, `:unavailable`, `:permission_denied`, ...) |
 | `{:error, {:auth_error, reason}}` | No access token could be obtained; nothing was sent |
-| `{:error, {:pool_error, reason}}` | No connection could be checked out of the pool |
+| `{:error, {:pool_error, reason}}` | No channel could be checked out of the pool: `:not_connected`, `:draining` or `:max_streams_reached` |
 | `{:error, {:execution_error, message}}` | The operation raised; `message` is `Exception.message/1` |
 | `{:error, {:execution_error, {:exit \| :throw, term}}}` | The operation exited or threw |
 | `{:error, {:incomplete_read, {status_atom, message}}}` | A streaming RPC (`read_rows/4`, `sample_row_keys/4`, `mutate_rows/5`) failed mid-stream |

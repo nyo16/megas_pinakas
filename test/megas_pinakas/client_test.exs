@@ -17,8 +17,8 @@ defmodule MegasPinakas.ClientTest do
     test "returns a pool error when the pool is not started" do
       operation = fn _channel -> :ok end
 
-      # Since grpc_connection_pool 0.3.5, get_channel/1 returns
-      # {:error, :not_connected} rather than raising when the pool is missing.
+      # with_channel/2 returns {:error, :not_connected} rather than raising when
+      # the pool is missing.
       assert Client.execute(operation, pool: :nonexistent_pool) ==
                {:error, {:pool_error, :not_connected}}
     end
