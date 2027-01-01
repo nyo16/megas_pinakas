@@ -1,7 +1,7 @@
 defmodule MegasPinakas.MixProject do
   use Mix.Project
 
-  @version "0.8.2"
+  @version "0.8.3"
   @source_url "https://github.com/nyo16/megas_pinakas"
 
   def project do
@@ -110,7 +110,7 @@ defmodule MegasPinakas.MixProject do
 
   defp deps do
     [
-      {:grpc_connection_pool, "~> 0.6.0"},
+      {:grpc_connection_pool, "~> 0.6.1"},
       {:grpc, "~> 1.1"},
       {:googleapis_proto_ex, "~> 0.5"},
       {:jason, "~> 1.4"},
